@@ -1,0 +1,231 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: 'IBM Plex Serif', Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-serif: 'IBM Plex Serif', Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* ==========================================================================
+   WARM SAND AND ESPRESSO COLOR SCHEME (Light Mode)
+   Palette:
+   - Background: #F5EFE6
+   - Cards:      #E8DCC8
+   - Accent:     #A67C52
+   - Buttons:    #5C4033
+   - Text:       #2B1D14
+   ========================================================================== */
+
+:root {
+  --bg: #F5EFE6;
+  --bg-card: #E8DCC8;
+  --bg-subtle: #DFD0B8;
+  --border-subtle: rgba(166, 124, 82, 0.28);
+  --ink: #2B1D14;
+  --ink-secondary: #5C4033;
+  --ink-muted: #856A55;
+  --ink-faint: rgba(43, 29, 20, 0.07);
+  --accent: #A67C52;
+  --accent-soft: rgba(166, 124, 82, 0.14);
+  --btn-primary: #5C4033;
+  --btn-primary-text: #F5EFE6;
+  --btn-primary-hover: #483226;
+
+  /* Neumorphic Shadows for Warm Sand & Espresso */
+  --neu-shadow-dark: rgba(175, 155, 133, 0.55);
+  --neu-shadow-light: rgba(255, 255, 255, 0.95);
+  --neu-inset-dark: rgba(175, 155, 133, 0.45);
+  --neu-inset-light: rgba(255, 255, 255, 0.9);
+}
+
+/* Light mode Tailwind mapping to enforce Warm Sand and Espresso palette */
+html:not(.dark) {
+  --color-slate-950: #1a110b;
+  --color-slate-900: #22160f;
+  --color-slate-800: #2B1D14;
+  --color-slate-700: #463226;
+  --color-slate-600: #5C4033;
+  --color-slate-500: #7d6553;
+  --color-slate-400: #9c8470;
+  --color-slate-300: #c2aea0;
+  --color-slate-200: #d8c8b8;
+  --color-slate-100: #E8DCC8;
+  --color-slate-50:  #F5EFE6;
+
+  --color-blue-900: #422f20;
+  --color-blue-800: #5C4033;
+  --color-blue-700: #7d5937;
+  --color-blue-600: #A67C52;
+  --color-blue-500: #b58d64;
+  --color-blue-400: #c9a37c;
+  --color-blue-300: #dcbe9d;
+  --color-blue-200: #ecd9c3;
+  --color-blue-100: #f4e9dc;
+  --color-blue-50:  #F5EFE6;
+}
+
+/* Dark Espresso Palette (Dark Mode) */
+.dark {
+  --bg: #15100C;
+  --bg-card: #201812;
+  --bg-subtle: #19130F;
+  --border-subtle: rgba(217, 179, 130, 0.14);
+  --ink: #F5EFE6;
+  --ink-secondary: #D3C1AE;
+  --ink-muted: #9C8470;
+  --ink-faint: rgba(245, 239, 230, 0.08);
+  --accent: #D9B382;
+  --accent-soft: rgba(217, 179, 130, 0.16);
+  --btn-primary: #D9B382;
+  --btn-primary-text: #15100C;
+  --btn-primary-hover: #C9A06B;
+
+  --neu-shadow-dark: rgba(6, 4, 2, 0.82);
+  --neu-shadow-light: rgba(62, 47, 35, 0.24);
+  --neu-inset-dark: rgba(5, 3, 2, 0.78);
+  --neu-inset-light: rgba(58, 44, 33, 0.22);
+
+  --color-slate-950: #0F0B08;
+  --color-slate-900: #15100C;
+  --color-slate-800: #201812;
+  --color-slate-700: #33271E;
+  --color-slate-600: #5C493B;
+  --color-slate-500: #8D7663;
+  --color-slate-400: #A89380;
+  --color-slate-300: #D3C1AE;
+  --color-slate-200: #E5D7C6;
+  --color-slate-100: #F1E8DA;
+  --color-slate-50:  #F9F4EC;
+
+  --color-blue-900: #3E2C1B;
+  --color-blue-800: #594029;
+  --color-blue-700: #7B5A3C;
+  --color-blue-600: #A67C52;
+  --color-blue-500: #C9A06B;
+  --color-blue-400: #D9B382;
+  --color-blue-300: #E5C9A3;
+  --color-blue-200: #EFE0C7;
+  --color-blue-100: #F7EFE2;
+  --color-blue-50:  #FCF8F1;
+}
+
+@layer base {
+  body {
+    font-family: 'IBM Plex Serif', Georgia, Cambria, "Times New Roman", Times, serif;
+    background-color: var(--bg);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition: background-color 250ms ease, color 250ms ease;
+  }
+}
+
+.font-syne {
+  font-family: 'IBM Plex Serif', Georgia, Cambria, "Times New Roman", Times, serif;
+}
+
+.font-mono {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.label-mono {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+/* --- Warm Sand & Espresso Neumorphic Surfaces --- */
+
+.neu-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 1.25rem;
+  box-shadow:
+    6px 6px 14px var(--neu-shadow-dark),
+    -4px -4px 10px var(--neu-shadow-light);
+}
+
+.neu-raised {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+  box-shadow:
+    4px 4px 10px var(--neu-shadow-dark),
+    -3px -3px 8px var(--neu-shadow-light);
+}
+
+.neu-raised-sm {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.75rem;
+  box-shadow:
+    3px 3px 7px var(--neu-shadow-dark),
+    -2px -2px 5px var(--neu-shadow-light);
+}
+
+.neu-inset {
+  background-color: var(--bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.875rem;
+  box-shadow:
+    inset 3px 3px 7px var(--neu-inset-dark),
+    inset -3px -3px 7px var(--neu-inset-light);
+}
+
+.neu-inset-sm {
+  background-color: var(--bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.625rem;
+  box-shadow:
+    inset 2px 2px 5px var(--neu-inset-dark),
+    inset -2px -2px 5px var(--neu-inset-light);
+}
+
+.neu-btn {
+  background-color: var(--bg-card);
+  color: var(--ink);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.875rem;
+  box-shadow:
+    3px 3px 8px var(--neu-shadow-dark),
+    -2px -2px 6px var(--neu-shadow-light);
+  transition: transform 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+  cursor: pointer;
+}
+.neu-btn:hover {
+  background-color: var(--bg-subtle);
+}
+.neu-btn:active {
+  box-shadow:
+    inset 2px 2px 5px var(--neu-inset-dark),
+    inset -2px -2px 5px var(--neu-inset-light);
+}
+
+.neu-btn-primary {
+  background-color: var(--btn-primary);
+  color: var(--btn-primary-text);
+  border: 1px solid transparent;
+  border-radius: 0.875rem;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(43, 29, 20, 0.22);
+  transition: background-color 150ms ease, transform 150ms ease, opacity 150ms ease;
+  cursor: pointer;
+}
+.neu-btn-primary:hover {
+  background-color: var(--btn-primary-hover);
+}
+
+.neu-icon-well {
+  background-color: var(--bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.875rem;
+  box-shadow:
+    inset 2px 2px 5px var(--neu-inset-dark),
+    inset -2px -2px 5px var(--neu-inset-light);
+}

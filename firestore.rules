@@ -1,0 +1,676 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email_verified == true;
+    }
+
+    function authEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function emailRolePath() {
+      return /databases/$(database)/documents/email_roles/$(authEmailLower());
+    }
+
+    // Built-in institutional Master Code verified strictly by security rules (case-insensitive),
+    // plus optional active codes in /block_setup_codes (unreadable by clients).
+    function isValidMasterCode(code) {
+      return code is string &&
+        code.size() > 0 &&
+        code.size() <= 128 &&
+        (
+          code.upper() == 'WARDEN-SECURE-2026' ||
+          (
+            exists(/databases/$(database)/documents/block_setup_codes/$(code)) &&
+            get(/databases/$(database)/documents/block_setup_codes/$(code)).data.active == true
+          )
+        );
+    }
+
+    function hasNonEmptyBlockId(data) {
+      return 'blockId' in data &&
+        data.blockId is string &&
+        data.blockId.trim().size() > 0;
+    }
+
+    function matchesExistingWardenProfile(userData, targetBlockId) {
+      return userData.role == 'warden' &&
+        (
+          (
+            hasNonEmptyBlockId(userData) &&
+            targetBlockId == userData.blockId
+          ) ||
+          (
+            !hasNonEmptyBlockId(userData) &&
+            !exists(/databases/$(database)/documents/blocks/$(targetBlockId)) &&
+            existsAfter(/databases/$(database)/documents/blocks/$(targetBlockId)) &&
+            getAfter(/databases/$(database)/documents/blocks/$(targetBlockId)).data.createdByUid == request.auth.uid
+          )
+        );
+    }
+
+    function isAfterChiefData(afterData, targetBlockId) {
+      return afterData.role == 'warden' &&
+        afterData.level == 'chief' &&
+        afterData.blockId == targetBlockId;
+    }
+
+    // Validates that an approved student's complaint blockId strictly matches their assigned blockId,
+    // or (for legacy approved student profiles created before blockId existed) their hostelCode's blockId.
+    function studentMatchesBlock(userData, targetBlockId) {
+      return targetBlockId is string &&
+        targetBlockId.size() > 0 &&
+        (
+          (
+            'blockId' in userData &&
+            userData.blockId is string &&
+            userData.blockId.size() > 0 &&
+            targetBlockId == userData.blockId
+          ) ||
+          (
+            (!('blockId' in userData) || !(userData.blockId is string) || userData.blockId.size() == 0) &&
+            'hostelCode' in userData &&
+            userData.hostelCode is string &&
+            userData.hostelCode.size() > 0 &&
+            (
+              (
+                exists(/databases/$(database)/documents/hostels/$(userData.hostelCode)) &&
+                'blockId' in get(/databases/$(database)/documents/hostels/$(userData.hostelCode)).data &&
+                get(/databases/$(database)/documents/hostels/$(userData.hostelCode)).data.blockId is string &&
+                get(/databases/$(database)/documents/hostels/$(userData.hostelCode)).data.blockId.size() > 0 &&
+                targetBlockId == get(/databases/$(database)/documents/hostels/$(userData.hostelCode)).data.blockId
+              ) ||
+              (
+                (
+                  !exists(/databases/$(database)/documents/hostels/$(userData.hostelCode)) ||
+                  !('blockId' in get(/databases/$(database)/documents/hostels/$(userData.hostelCode)).data) ||
+                  !(get(/databases/$(database)/documents/hostels/$(userData.hostelCode)).data.blockId is string) ||
+                  get(/databases/$(database)/documents/hostels/$(userData.hostelCode)).data.blockId.size() == 0
+                ) &&
+                targetBlockId == userData.hostelCode
+              )
+            )
+          )
+        );
+    }
+
+    // Source of truth for Chief Wardens.
+    function isChief() {
+      return hasVerifiedEmail() &&
+        exists(emailRolePath()) &&
+        get(emailRolePath()).data.role == 'warden' &&
+        get(emailRolePath()).data.level == 'chief' &&
+        get(emailRolePath()).data.blockId is string &&
+        get(emailRolePath()).data.blockId.size() > 0;
+    }
+
+    // Source of truth for Sub-Staff / Caretakers (deactivated staff lose access immediately).
+    function isActiveStaff() {
+      return hasVerifiedEmail() &&
+        exists(emailRolePath()) &&
+        get(emailRolePath()).data.role == 'warden' &&
+        get(emailRolePath()).data.level == 'staff' &&
+        get(emailRolePath()).data.blockId is string &&
+        get(emailRolePath()).data.blockId.size() > 0 &&
+        'staffId' in get(emailRolePath()).data &&
+        get(emailRolePath()).data.staffId is string &&
+        exists(/databases/$(database)/documents/staff/$(get(emailRolePath()).data.staffId)) &&
+        get(/databases/$(database)/documents/staff/$(get(emailRolePath()).data.staffId)).data.status == 'active' &&
+        get(/databases/$(database)/documents/staff/$(get(emailRolePath()).data.staffId)).data.blockId == get(emailRolePath()).data.blockId;
+    }
+
+    function isChiefOf(blockId) {
+      return blockId is string &&
+        blockId.size() > 0 &&
+        isChief() &&
+        get(emailRolePath()).data.blockId == blockId;
+    }
+
+    function isWardenOf(blockId) {
+      return blockId is string &&
+        blockId.size() > 0 &&
+        (isChief() || isActiveStaff()) &&
+        get(emailRolePath()).data.blockId == blockId;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Immutable source of truth for role, warden level, staffId, and blockId.
+    // - App can create student self-locks.
+    // - First-time Chief Warden (or unlinked existing warden profile) can create a chief lock
+    //   only when verified by Master Code.
+    // - Chief can create staff locks in own block.
+    // - Update & delete are permanently denied.
+    match /email_roles/{emailId} {
+      allow get: if (hasVerifiedEmail() && authEmailLower() == emailId) ||
+        (
+          isChief() &&
+          (
+            resource == null ||
+            (
+              resource.data.role == 'warden' &&
+              resource.data.blockId == get(emailRolePath()).data.blockId
+            )
+          )
+        );
+
+      allow list: if false;
+
+      allow create: if isValidId(emailId) &&
+        request.resource.data.lockedAt is string &&
+        request.resource.data.lockedAt.size() <= 64 &&
+        (
+          (
+            hasVerifiedEmail() &&
+            authEmailLower() == emailId &&
+            request.resource.data.role == 'student' &&
+            request.resource.data.uid == request.auth.uid &&
+            request.resource.data.keys().hasAll(['role', 'uid', 'lockedAt']) &&
+            request.resource.data.keys().hasOnly(['role', 'uid', 'hostelCode', 'blockId', 'lockedAt']) &&
+            (!('hostelCode' in request.resource.data) || (request.resource.data.hostelCode is string && request.resource.data.hostelCode.size() <= 64)) &&
+            (!('blockId' in request.resource.data) || (request.resource.data.blockId is string && request.resource.data.blockId.size() <= 64))
+          ) ||
+          (
+            hasVerifiedEmail() &&
+            authEmailLower() == emailId &&
+            request.resource.data.role == 'warden' &&
+            request.resource.data.level == 'chief' &&
+            isValidId(request.resource.data.blockId) &&
+            isValidId(request.resource.data.hostelCode) &&
+            isValidMasterCode(request.resource.data.setupCode) &&
+            request.resource.data.keys().hasAll(['role', 'level', 'blockId', 'hostelCode', 'setupCode', 'lockedAt']) &&
+            request.resource.data.keys().hasOnly(['role', 'level', 'blockId', 'hostelCode', 'setupCode', 'lockedAt']) &&
+            (
+              // 1. Brand-new Chief Warden creating a brand-new unclaimed block atomically
+              (
+                !exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+                !exists(/databases/$(database)/documents/blocks/$(request.resource.data.blockId)) &&
+                existsAfter(/databases/$(database)/documents/blocks/$(request.resource.data.blockId)) &&
+                getAfter(/databases/$(database)/documents/blocks/$(request.resource.data.blockId)).data.createdByUid == request.auth.uid
+              ) ||
+              // 2. Existing /users/{uid} warden profile missing /email_roles/{email}
+              (
+                exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+                matchesExistingWardenProfile(
+                  get(/databases/$(database)/documents/users/$(request.auth.uid)).data,
+                  request.resource.data.blockId
+                )
+              )
+            )
+          ) ||
+          (
+            request.resource.data.role == 'warden' &&
+            request.resource.data.level == 'staff' &&
+            isChief() &&
+            request.resource.data.blockId == get(emailRolePath()).data.blockId &&
+            isValidId(request.resource.data.staffId) &&
+            request.resource.data.keys().hasAll(['role', 'level', 'blockId', 'staffId', 'lockedAt']) &&
+            request.resource.data.keys().hasOnly(['role', 'level', 'blockId', 'staffId', 'hostelCode', 'lockedAt']) &&
+            (!('hostelCode' in request.resource.data) || (request.resource.data.hostelCode is string && request.resource.data.hostelCode.size() <= 64))
+          )
+        );
+
+      allow update, delete: if false;
+    }
+
+    // Immutable registry of hostel blocks to prevent cross-block hijacking during Chief onboarding.
+    match /blocks/{blockId} {
+      allow read: if isWardenOf(blockId);
+
+      allow create: if isValidId(blockId) &&
+        hasVerifiedEmail() &&
+        !exists(/databases/$(database)/documents/blocks/$(blockId)) &&
+        request.resource.data.keys().hasAll(['blockId', 'name', 'createdByUid', 'createdByEmail', 'setupCode', 'createdAt']) &&
+        request.resource.data.keys().hasOnly(['blockId', 'name', 'createdByUid', 'createdByEmail', 'setupCode', 'createdAt']) &&
+        request.resource.data.blockId == blockId &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 128 &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.createdByEmail == authEmailLower() &&
+        request.resource.data.createdAt is string &&
+        request.resource.data.createdAt.size() <= 64 &&
+        isValidMasterCode(request.resource.data.setupCode);
+
+      allow update, delete: if false;
+    }
+
+    // Optional additional setup codes (never readable/listable by clients).
+    match /block_setup_codes/{codeId} {
+      allow read, write: if false;
+    }
+
+    // Complaints collection:
+    // - Students read only their own; wardens read only their own blockId.
+    // - Create requires signed-in approved student matching own uid & blockId, status == 'New'.
+    // - Staff update ONLY status, priority, assignedTo, wardenNotes (own blockId).
+    // - Chief can also delete complaints (own blockId). Students can never update or delete.
+    match /complaints/{complaintId} {
+      allow read: if (isSignedIn() && resource.data.studentId == request.auth.uid) ||
+        ('blockId' in resource.data && isWardenOf(resource.data.blockId));
+
+      allow create: if isSignedIn() &&
+        isValidId(complaintId) &&
+        request.resource.data.keys().hasAll([
+          'id', 'student', 'studentId', 'room', 'title', 'desc',
+          'category', 'priority', 'status', 'date', 'blockId', 'createdAt'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'student', 'studentId', 'room', 'title', 'desc',
+          'category', 'priority', 'status', 'date', 'blockId',
+          'hostelCode', 'hostelName', 'block', 'photoUrl', 'createdAt'
+        ]) &&
+        request.resource.data.id == complaintId &&
+        request.resource.data.studentId == request.auth.uid &&
+        request.resource.data.status == 'New' &&
+        request.resource.data.student is string &&
+        request.resource.data.student.size() > 0 &&
+        request.resource.data.student.size() <= 128 &&
+        request.resource.data.room is string &&
+        request.resource.data.room.size() > 0 &&
+        request.resource.data.room.size() <= 64 &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() > 0 &&
+        request.resource.data.title.size() <= 200 &&
+        request.resource.data.desc is string &&
+        request.resource.data.desc.size() > 0 &&
+        request.resource.data.desc.size() <= 2000 &&
+        request.resource.data.category is string &&
+        request.resource.data.category.size() > 0 &&
+        request.resource.data.category.size() <= 64 &&
+        request.resource.data.priority in ['High', 'Medium', 'Low'] &&
+        request.resource.data.date is string &&
+        request.resource.data.date.size() <= 64 &&
+        request.resource.data.blockId is string &&
+        request.resource.data.blockId.size() > 0 &&
+        request.resource.data.blockId.size() <= 64 &&
+        request.resource.data.createdAt is timestamp &&
+        (!('photoUrl' in request.resource.data) || (request.resource.data.photoUrl is string && request.resource.data.photoUrl.size() > 0 && request.resource.data.photoUrl.size() <= 2048)) &&
+        (!('hostelCode' in request.resource.data) || (request.resource.data.hostelCode is string && request.resource.data.hostelCode.size() <= 64)) &&
+        (!('hostelName' in request.resource.data) || (request.resource.data.hostelName is string && request.resource.data.hostelName.size() <= 128)) &&
+        (!('block' in request.resource.data) || (request.resource.data.block is string && request.resource.data.block.size() <= 128)) &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'student' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.approvalStatus == 'approved' &&
+        studentMatchesBlock(
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data,
+          request.resource.data.blockId
+        );
+
+      allow update: if isValidId(complaintId) &&
+        'blockId' in resource.data &&
+        request.resource.data.studentId == resource.data.studentId &&
+        request.resource.data.blockId == resource.data.blockId &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.status in ['New', 'Pending', 'In Progress', 'Resolved'] &&
+        request.resource.data.priority in ['High', 'Medium', 'Low'] &&
+        (!('assignedTo' in request.resource.data) || (request.resource.data.assignedTo is string && request.resource.data.assignedTo.size() <= 128)) &&
+        (!('wardenNotes' in request.resource.data) || (request.resource.data.wardenNotes is string && request.resource.data.wardenNotes.size() <= 1000)) &&
+        (
+          (
+            isWardenOf(resource.data.blockId) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'priority', 'assignedTo', 'wardenNotes'
+            ])
+          ) ||
+          (
+            isChiefOf(resource.data.blockId) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'priority', 'assignedTo', 'wardenNotes',
+              'title', 'desc', 'room', 'student'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(complaintId) &&
+        'blockId' in resource.data &&
+        isChiefOf(resource.data.blockId);
+    }
+
+    // Compressed complaint photo attachments (cross-device fallback when Storage bucket is unavailable):
+    // - Students read only their own; wardens read only their own blockId.
+    // - Create requires signed-in approved student matching own uid & blockId, immutable after write.
+    // - Chief Warden of matching blockId can delete when removing tickets.
+    match /complaint_photos/{complaintId} {
+      allow read: if (isSignedIn() && resource.data.studentId == request.auth.uid) ||
+        ('blockId' in resource.data && isWardenOf(resource.data.blockId));
+
+      allow create: if isSignedIn() &&
+        isValidId(complaintId) &&
+        request.resource.data.keys().hasAll([
+          'id', 'studentId', 'blockId', 'dataUrl', 'contentType', 'createdAt'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'studentId', 'blockId', 'dataUrl', 'contentType', 'createdAt'
+        ]) &&
+        request.resource.data.id == complaintId &&
+        request.resource.data.studentId == request.auth.uid &&
+        request.resource.data.blockId is string &&
+        request.resource.data.blockId.size() > 0 &&
+        request.resource.data.blockId.size() <= 64 &&
+        request.resource.data.contentType in ['image/jpeg', 'image/png', 'image/webp'] &&
+        request.resource.data.dataUrl is string &&
+        request.resource.data.dataUrl.size() > 0 &&
+        request.resource.data.dataUrl.size() <= 700000 &&
+        request.resource.data.dataUrl.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$') &&
+        request.resource.data.createdAt is timestamp &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'student' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.approvalStatus == 'approved' &&
+        studentMatchesBlock(
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data,
+          request.resource.data.blockId
+        );
+
+      allow update: if false;
+
+      allow delete: if isValidId(complaintId) &&
+        'blockId' in resource.data &&
+        isChiefOf(resource.data.blockId);
+    }
+
+    // Users collection:
+    // - Warden level & blockId are NEVER read from /users.
+    // - Strict approval state machine for students and chief wardens.
+    match /users/{userId} {
+      allow read: if isOwner(userId) ||
+        ('blockId' in resource.data && isWardenOf(resource.data.blockId));
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        !('level' in request.resource.data) &&
+        !('staffId' in request.resource.data) &&
+        !('isSubStaff' in request.resource.data) &&
+        request.resource.data.uid == request.auth.uid &&
+        (
+          (
+            request.resource.data.role == 'student' &&
+            request.resource.data.studentId == request.auth.uid &&
+            (!('approvalStatus' in request.resource.data) || request.resource.data.approvalStatus == 'pending') &&
+            (
+              !('email' in request.resource.data) ||
+              (
+                request.resource.data.email is string &&
+                (!hasVerifiedEmail() || request.resource.data.email.lower() == authEmailLower()) &&
+                (
+                  !exists(/databases/$(database)/documents/email_roles/$(request.resource.data.email.lower())) ||
+                  get(/databases/$(database)/documents/email_roles/$(request.resource.data.email.lower())).data.role == 'student'
+                )
+              )
+            )
+          ) ||
+          (
+            request.resource.data.role == 'warden' &&
+            (
+              (
+                (isChief() || isActiveStaff()) &&
+                request.resource.data.blockId == get(emailRolePath()).data.blockId
+              ) ||
+              (
+                hasVerifiedEmail() &&
+                existsAfter(emailRolePath()) &&
+                getAfter(emailRolePath()).data.role == 'warden' &&
+                getAfter(emailRolePath()).data.level == 'chief' &&
+                request.resource.data.blockId == getAfter(emailRolePath()).data.blockId
+              )
+            )
+          )
+        );
+
+      allow update: if isValidId(userId) && (
+        // 1. Student updating own profile under strict approval state machine
+        (
+          isOwner(userId) &&
+          resource.data.role == 'student' &&
+          resource.data.get('approvalStatus', '') != 'blocked' &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'role', 'uid', 'studentId', 'email', 'level', 'staffId', 'isSubStaff',
+            'approvedAt', 'approvedBy', 'blockedReason', 'blockedAt', 'blockedBy',
+            'rejectedAt', 'unblockedAt', 'unblockedBy'
+          ]) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['approvalStatus']) ||
+            (
+              request.resource.data.approvalStatus == 'pending' &&
+              (!('approvalStatus' in resource.data) || resource.data.approvalStatus == null || resource.data.approvalStatus == 'rejected')
+            )
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blockId', 'hostelCode']) ||
+            (
+              (!('approvalStatus' in resource.data) || resource.data.approvalStatus == null || resource.data.approvalStatus == 'rejected') &&
+              request.resource.data.approvalStatus == 'pending' &&
+              request.resource.data.hostelCode is string &&
+              exists(/databases/$(database)/documents/hostels/$(request.resource.data.hostelCode)) &&
+              get(/databases/$(database)/documents/hostels/$(request.resource.data.hostelCode)).data.active != false &&
+              request.resource.data.blockId == get(/databases/$(database)/documents/hostels/$(request.resource.data.hostelCode)).data.blockId
+            )
+          )
+        ) ||
+        // 2. Warden updating own display profile (or initializing missing blockId to own authoritative Chief blockId)
+        (
+          isOwner(userId) &&
+          resource.data.role == 'warden' &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'role', 'uid', 'email', 'level', 'staffId', 'isSubStaff'
+          ]) &&
+          (
+            (
+              (isChief() || isActiveStaff()) &&
+              (
+                !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blockId']) ||
+                (
+                  isChief() &&
+                  !hasNonEmptyBlockId(resource.data) &&
+                  request.resource.data.blockId == get(emailRolePath()).data.blockId
+                )
+              ) &&
+              (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['hostelCode']) || isChief())
+            ) ||
+            (
+              hasVerifiedEmail() &&
+              existsAfter(emailRolePath()) &&
+              isAfterChiefData(
+                getAfter(emailRolePath()).data,
+                request.resource.data.get('blockId', resource.data.get('blockId', ''))
+              ) &&
+              (
+                !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blockId']) ||
+                !hasNonEmptyBlockId(resource.data)
+              )
+            )
+          )
+        ) ||
+        // 3. Chief warden (own block only) transitioning student approval state
+        (
+          isChief() &&
+          resource.data.role == 'student' &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'role', 'level', 'email', 'uid', 'studentId'
+          ]) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'approvalStatus', 'hostelCode', 'hostelName', 'room', 'block', 'blockId',
+            'profileCompleted', 'approvedAt', 'approvedBy', 'rejectedReason', 'rejectedAt',
+            'blockedReason', 'blockedAt', 'blockedBy', 'unblockedAt', 'unblockedBy', 'updatedAt'
+          ]) &&
+          (
+            (
+              resource.data.get('approvalStatus', '') == 'pending' &&
+              request.resource.data.approvalStatus == 'approved' &&
+              request.resource.data.blockId == get(emailRolePath()).data.blockId &&
+              (
+                ('blockId' in resource.data && resource.data.blockId == get(emailRolePath()).data.blockId) ||
+                (
+                  !('blockId' in resource.data) &&
+                  request.resource.data.hostelCode is string &&
+                  exists(/databases/$(database)/documents/join_requests/$(userId + '_' + request.resource.data.hostelCode)) &&
+                  get(/databases/$(database)/documents/join_requests/$(userId + '_' + request.resource.data.hostelCode)).data.blockId == get(emailRolePath()).data.blockId
+                )
+              )
+            ) ||
+            (
+              'blockId' in resource.data &&
+              resource.data.blockId == get(emailRolePath()).data.blockId &&
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blockId']) &&
+              (
+                (resource.data.get('approvalStatus', '') == 'pending' && request.resource.data.approvalStatus in ['rejected', 'blocked']) ||
+                (resource.data.get('approvalStatus', '') == 'rejected' && request.resource.data.approvalStatus == 'blocked') ||
+                (resource.data.get('approvalStatus', '') == 'approved' && request.resource.data.approvalStatus == 'blocked') ||
+                (resource.data.get('approvalStatus', '') == 'blocked' && request.resource.data.approvalStatus == 'approved')
+              )
+            )
+          )
+        )
+      );
+
+      allow delete: if isValidId(userId) &&
+        resource.data.role == 'student' &&
+        'blockId' in resource.data &&
+        isChiefOf(resource.data.blockId);
+    }
+
+    // Student join requests:
+    // - Create requires doc id == studentId + '_' + hostelCode, studentId == auth.uid,
+    //   status == 'pending', blockId == /hostels/{hostelCode}.blockId, and student not blocked.
+    // - Read by own student or warden of matching blockId.
+    // - Update by Chief of matching blockId (or rejected student re-applying).
+    match /join_requests/{requestId} {
+      allow read: if (isSignedIn() && resource.data.studentId == request.auth.uid) ||
+        ('blockId' in resource.data && isWardenOf(resource.data.blockId));
+
+      allow create: if isSignedIn() &&
+        isValidId(requestId) &&
+        request.resource.data.studentId == request.auth.uid &&
+        request.resource.data.hostelCode is string &&
+        request.resource.data.hostelCode.size() > 0 &&
+        request.resource.data.hostelCode.size() <= 64 &&
+        requestId == request.auth.uid + '_' + request.resource.data.hostelCode &&
+        request.resource.data.status == 'pending' &&
+        exists(/databases/$(database)/documents/hostels/$(request.resource.data.hostelCode)) &&
+        get(/databases/$(database)/documents/hostels/$(request.resource.data.hostelCode)).data.active != false &&
+        request.resource.data.blockId == get(/databases/$(database)/documents/hostels/$(request.resource.data.hostelCode)).data.blockId &&
+        (
+          !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('approvalStatus', '') != 'blocked'
+        );
+
+      allow update: if isValidId(requestId) && (
+        (
+          isSignedIn() &&
+          resource.data.studentId == request.auth.uid &&
+          resource.data.status == 'rejected' &&
+          request.resource.data.status == 'pending' &&
+          request.resource.data.studentId == resource.data.studentId &&
+          request.resource.data.hostelCode == resource.data.hostelCode &&
+          request.resource.data.blockId == resource.data.blockId &&
+          (
+            !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('approvalStatus', '') != 'blocked'
+          )
+        ) ||
+        (
+          'blockId' in resource.data &&
+          isChiefOf(resource.data.blockId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'id', 'studentId', 'blockId', 'hostelCode', 'role', 'level', 'email', 'uid'
+          ]) &&
+          (
+            (resource.data.status == 'pending' && request.resource.data.status in ['approved', 'rejected', 'blocked']) ||
+            (resource.data.status == 'rejected' && request.resource.data.status == 'blocked') ||
+            (resource.data.status == 'approved' && request.resource.data.status == 'blocked') ||
+            (resource.data.status == 'blocked' && request.resource.data.status == 'approved')
+          )
+        )
+      );
+
+      allow delete: if isValidId(requestId) &&
+        'blockId' in resource.data &&
+        isChiefOf(resource.data.blockId);
+    }
+
+    // Administrative sub-staff directory:
+    // - Chief of own blockId can read, create, update, delete.
+    // - Staff member can read only their own record by verified email.
+    match /staff/{staffId} {
+      allow read: if ('blockId' in resource.data && isChiefOf(resource.data.blockId)) ||
+        (hasVerifiedEmail() && resource.data.email == authEmailLower());
+
+      allow create: if isValidId(staffId) &&
+        isChiefOf(request.resource.data.blockId) &&
+        request.resource.data.id == staffId &&
+        request.resource.data.email is string &&
+        request.resource.data.name is string &&
+        request.resource.data.status in ['active', 'inactive'];
+
+      allow update: if isValidId(staffId) &&
+        'blockId' in resource.data &&
+        isChiefOf(resource.data.blockId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'id', 'blockId', 'email', 'role', 'level', 'uid'
+        ]) &&
+        request.resource.data.status in ['active', 'inactive'];
+
+      allow delete: if isValidId(staffId) &&
+        'blockId' in resource.data &&
+        isChiefOf(resource.data.blockId);
+    }
+
+    // Hostels directory and rotatable join codes (blockId stays constant across rotations):
+    match /hostels/{hostelCode} {
+      allow get: if isSignedIn();
+      allow list: if 'blockId' in resource.data && isWardenOf(resource.data.blockId);
+
+      allow create: if isValidId(hostelCode) &&
+        request.resource.data.code == hostelCode &&
+        isValidId(request.resource.data.blockId) &&
+        (
+          isChiefOf(request.resource.data.blockId) ||
+          (
+            hasVerifiedEmail() &&
+            existsAfter(emailRolePath()) &&
+            isAfterChiefData(getAfter(emailRolePath()).data, request.resource.data.blockId)
+          )
+        );
+
+      allow update: if isValidId(hostelCode) &&
+        'blockId' in resource.data &&
+        isChiefOf(resource.data.blockId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'code', 'blockId', 'role', 'level', 'uid'
+        ]);
+
+      allow delete: if isValidId(hostelCode) &&
+        'blockId' in resource.data &&
+        isChiefOf(resource.data.blockId);
+    }
+
+    // System configurations: denied to all clients
+    match /system_config/{docId} {
+      allow read, write: if false;
+    }
+
+    // Diagnostic 'test' collection closed
+    match /test/{docId} {
+      allow read, write: if false;
+    }
+
+    // Default deny fallback
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
