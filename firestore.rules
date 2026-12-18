@@ -6,7 +6,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() > 0 && id.size() <= 128;
+      return id is string && id.size() > 0 && id.size() <= 128 && !id.matches('.*[/].*');
     }
 
     function hasVerifiedEmail() {
@@ -24,19 +24,45 @@ service cloud.firestore {
       return /databases/$(database)/documents/email_roles/$(authEmailLower());
     }
 
-    // Built-in institutional Master Code verified strictly by security rules (case-insensitive),
-    // plus optional active codes in /block_setup_codes (unreadable by clients).
-    function isValidMasterCode(code) {
-      return code is string &&
-        code.size() > 0 &&
-        code.size() <= 128 &&
-        (
-          code.upper() == 'WARDEN-SECURE-2026' ||
-          (
-            exists(/databases/$(database)/documents/block_setup_codes/$(code)) &&
-            get(/databases/$(database)/documents/block_setup_codes/$(code)).data.active == true
-          )
-        );
+    // Only the rules engine and trusted administrators can read the shared key.
+    function validMasterProof(proof) {
+      let masterKey = get(/databases/$(database)/documents/system_config/wardenMaster).data.masterKey;
+      return masterKey is string && masterKey.matches('^[a-f0-9]{64}$') &&
+        proof is bytes && proof.size() == 32 &&
+        proof == hashing.sha256(masterKey + ':' + request.auth.uid);
+    }
+
+    function shortText(value, limit) {
+      return value is string && value.size() > 0 && value.size() <= limit;
+    }
+
+    function optionalText(data, key, limit) {
+      return !(key in data) || (data[key] is string && data[key].size() <= limit);
+    }
+
+    function validProfile(data) {
+      return optionalText(data, 'name', 128) && optionalText(data, 'email', 254) &&
+        optionalText(data, 'phone', 32) && optionalText(data, 'room', 64) &&
+        optionalText(data, 'rollNo', 64) && optionalText(data, 'course', 128) &&
+        optionalText(data, 'hostelName', 128) && optionalText(data, 'block', 128) &&
+        optionalText(data, 'hostelCode', 64) && optionalText(data, 'blockId', 64) &&
+        optionalText(data, 'updatedAt', 64) && optionalText(data, 'joinRequestedAt', 64) &&
+        optionalText(data, 'duties', 1000) && optionalText(data, 'designation', 128) && optionalText(data, 'rejectedReason', 1000) &&
+        (!('profileCompleted' in data) || data.profileCompleted is bool);
+    }
+
+    function validJoinRequest(data, id) {
+      let applicant = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return hasVerifiedEmail() && data.id == id &&
+        applicant.role == 'student' && applicant.approvalStatus == 'pending' &&
+        applicant.blockId == data.blockId && applicant.hostelCode == data.hostelCode &&
+        data.keys().hasOnly(['id','studentId','studentName','studentEmail','studentPhone','room','rollNo',
+          'course','blockId','hostelCode','hostelName','block','status','createdAt']) &&
+        data.studentEmail is string && data.studentEmail.lower() == authEmailLower() &&
+        optionalText(data, 'studentName', 128) && optionalText(data, 'studentPhone', 32) &&
+        optionalText(data, 'room', 64) && optionalText(data, 'rollNo', 64) &&
+        optionalText(data, 'course', 128) && optionalText(data, 'hostelName', 128) &&
+        optionalText(data, 'block', 128) && optionalText(data, 'createdAt', 64);
     }
 
     function hasNonEmptyBlockId(data) {
@@ -128,6 +154,7 @@ service cloud.firestore {
         get(emailRolePath()).data.staffId is string &&
         exists(/databases/$(database)/documents/staff/$(get(emailRolePath()).data.staffId)) &&
         get(/databases/$(database)/documents/staff/$(get(emailRolePath()).data.staffId)).data.status == 'active' &&
+        get(/databases/$(database)/documents/staff/$(get(emailRolePath()).data.staffId)).data.email == authEmailLower() &&
         get(/databases/$(database)/documents/staff/$(get(emailRolePath()).data.staffId)).data.blockId == get(emailRolePath()).data.blockId;
     }
 
@@ -152,7 +179,7 @@ service cloud.firestore {
     // Immutable source of truth for role, warden level, staffId, and blockId.
     // - App can create student self-locks.
     // - First-time Chief Warden (or unlinked existing warden profile) can create a chief lock
-    //   only when verified by Master Code.
+    //   only when authorized by the shared master code.
     // - Chief can create staff locks in own block.
     // - Update & delete are permanently denied.
     match /email_roles/{emailId} {
@@ -191,9 +218,9 @@ service cloud.firestore {
             request.resource.data.level == 'chief' &&
             isValidId(request.resource.data.blockId) &&
             isValidId(request.resource.data.hostelCode) &&
-            isValidMasterCode(request.resource.data.setupCode) &&
-            request.resource.data.keys().hasAll(['role', 'level', 'blockId', 'hostelCode', 'setupCode', 'lockedAt']) &&
-            request.resource.data.keys().hasOnly(['role', 'level', 'blockId', 'hostelCode', 'setupCode', 'lockedAt']) &&
+            validMasterProof(request.resource.data.masterProof) &&
+            request.resource.data.keys().hasAll(['role', 'level', 'blockId', 'hostelCode', 'masterProof', 'lockedAt']) &&
+            request.resource.data.keys().hasOnly(['role', 'level', 'blockId', 'hostelCode', 'masterProof', 'lockedAt']) &&
             (
               // 1. Brand-new Chief Warden creating a brand-new unclaimed block atomically
               (
@@ -234,8 +261,8 @@ service cloud.firestore {
       allow create: if isValidId(blockId) &&
         hasVerifiedEmail() &&
         !exists(/databases/$(database)/documents/blocks/$(blockId)) &&
-        request.resource.data.keys().hasAll(['blockId', 'name', 'createdByUid', 'createdByEmail', 'setupCode', 'createdAt']) &&
-        request.resource.data.keys().hasOnly(['blockId', 'name', 'createdByUid', 'createdByEmail', 'setupCode', 'createdAt']) &&
+        request.resource.data.keys().hasAll(['blockId', 'name', 'createdByUid', 'createdByEmail', 'createdAt']) &&
+        request.resource.data.keys().hasOnly(['blockId', 'name', 'createdByUid', 'createdByEmail', 'createdAt']) &&
         request.resource.data.blockId == blockId &&
         request.resource.data.name is string &&
         request.resource.data.name.size() > 0 &&
@@ -244,12 +271,12 @@ service cloud.firestore {
         request.resource.data.createdByEmail == authEmailLower() &&
         request.resource.data.createdAt is string &&
         request.resource.data.createdAt.size() <= 64 &&
-        isValidMasterCode(request.resource.data.setupCode);
+        !exists(emailRolePath()) &&
+        isAfterChiefData(getAfter(emailRolePath()).data, blockId);
 
       allow update, delete: if false;
     }
 
-    // Optional additional setup codes (never readable/listable by clients).
     match /block_setup_codes/{codeId} {
       allow read, write: if false;
     }
@@ -259,12 +286,28 @@ service cloud.firestore {
     // - Create requires signed-in approved student matching own uid & blockId, status == 'New'.
     // - Staff update ONLY status, priority, assignedTo, wardenNotes (own blockId).
     // - Chief can also delete complaints (own blockId). Students can never update or delete.
+    // One new ticket per verified account every 10 seconds. Both writes must agree.
+    function hasSubmissionSlot(id) {
+      let slot = getAfter(/databases/$(database)/documents/complaint_limits/$(request.auth.uid)).data;
+      return slot.ticketId == id && slot.submittedAt == request.time;
+    }
+
+    match /complaint_limits/{uid} {
+      allow create, update: if isOwner(uid) && hasVerifiedEmail() &&
+        request.resource.data.keys().hasOnly(['ticketId','submittedAt']) &&
+        isValidId(request.resource.data.ticketId) &&
+        request.resource.data.submittedAt == request.time &&
+        (resource == null || request.time >= resource.data.submittedAt + duration.value(10, 's')) &&
+        !exists(/databases/$(database)/documents/complaints/$(request.resource.data.ticketId)) &&
+        getAfter(/databases/$(database)/documents/complaints/$(request.resource.data.ticketId)).data.studentId == uid;
+    }
+
     match /complaints/{complaintId} {
       allow read: if (isSignedIn() && resource.data.studentId == request.auth.uid) ||
         ('blockId' in resource.data && isWardenOf(resource.data.blockId));
 
-      allow create: if isSignedIn() &&
-        isValidId(complaintId) &&
+      allow create: if hasVerifiedEmail() &&
+        isValidId(complaintId) && hasSubmissionSlot(complaintId) &&
         request.resource.data.keys().hasAll([
           'id', 'student', 'studentId', 'room', 'title', 'desc',
           'category', 'priority', 'status', 'date', 'blockId', 'createdAt'
@@ -289,7 +332,7 @@ service cloud.firestore {
         request.resource.data.desc is string &&
         request.resource.data.desc.size() > 0 &&
         request.resource.data.desc.size() <= 2000 &&
-        request.resource.data.category is string &&
+        request.resource.data.category in ['Plumbing','Electrical','Cleaning','Food','Furniture','Maintenance','Water Supply','Wi-Fi / Internet','Other','Civil'] &&
         request.resource.data.category.size() > 0 &&
         request.resource.data.category.size() <= 64 &&
         request.resource.data.priority in ['High', 'Medium', 'Low'] &&
@@ -298,8 +341,12 @@ service cloud.firestore {
         request.resource.data.blockId is string &&
         request.resource.data.blockId.size() > 0 &&
         request.resource.data.blockId.size() <= 64 &&
-        request.resource.data.createdAt is timestamp &&
-        (!('photoUrl' in request.resource.data) || (request.resource.data.photoUrl is string && request.resource.data.photoUrl.size() > 0 && request.resource.data.photoUrl.size() <= 2048)) &&
+        request.resource.data.createdAt == request.time &&
+        (!('photoUrl' in request.resource.data) || (
+          request.resource.data.photoUrl == 'firestore://complaint_photos/' + complaintId &&
+          !exists(/databases/$(database)/documents/complaint_photos/$(complaintId)) &&
+          getAfter(/databases/$(database)/documents/complaint_photos/$(complaintId)).data.studentId == request.auth.uid
+        )) &&
         (!('hostelCode' in request.resource.data) || (request.resource.data.hostelCode is string && request.resource.data.hostelCode.size() <= 64)) &&
         (!('hostelName' in request.resource.data) || (request.resource.data.hostelName is string && request.resource.data.hostelName.size() <= 128)) &&
         (!('block' in request.resource.data) || (request.resource.data.block is string && request.resource.data.block.size() <= 128)) &&
@@ -316,6 +363,8 @@ service cloud.firestore {
         request.resource.data.studentId == resource.data.studentId &&
         request.resource.data.blockId == resource.data.blockId &&
         request.resource.data.id == resource.data.id &&
+        shortText(request.resource.data.title, 200) && shortText(request.resource.data.desc, 2000) &&
+        shortText(request.resource.data.room, 64) && shortText(request.resource.data.student, 128) &&
         request.resource.data.status in ['New', 'Pending', 'In Progress', 'Resolved'] &&
         request.resource.data.priority in ['High', 'Medium', 'Low'] &&
         (!('assignedTo' in request.resource.data) || (request.resource.data.assignedTo is string && request.resource.data.assignedTo.size() <= 128)) &&
@@ -338,10 +387,11 @@ service cloud.firestore {
 
       allow delete: if isValidId(complaintId) &&
         'blockId' in resource.data &&
-        isChiefOf(resource.data.blockId);
+        isChiefOf(resource.data.blockId) &&
+        !existsAfter(/databases/$(database)/documents/complaint_photos/$(complaintId));
     }
 
-    // Compressed complaint photo attachments (cross-device fallback when Storage bucket is unavailable):
+    // Compressed private photo attachments:
     // - Students read only their own; wardens read only their own blockId.
     // - Create requires signed-in approved student matching own uid & blockId, immutable after write.
     // - Chief Warden of matching blockId can delete when removing tickets.
@@ -349,7 +399,7 @@ service cloud.firestore {
       allow read: if (isSignedIn() && resource.data.studentId == request.auth.uid) ||
         ('blockId' in resource.data && isWardenOf(resource.data.blockId));
 
-      allow create: if isSignedIn() &&
+      allow create: if hasVerifiedEmail() &&
         isValidId(complaintId) &&
         request.resource.data.keys().hasAll([
           'id', 'studentId', 'blockId', 'dataUrl', 'contentType', 'createdAt'
@@ -362,12 +412,16 @@ service cloud.firestore {
         request.resource.data.blockId is string &&
         request.resource.data.blockId.size() > 0 &&
         request.resource.data.blockId.size() <= 64 &&
-        request.resource.data.contentType in ['image/jpeg', 'image/png', 'image/webp'] &&
+        !exists(/databases/$(database)/documents/complaints/$(complaintId)) &&
+        getAfter(/databases/$(database)/documents/complaints/$(complaintId)).data.photoUrl == 'firestore://complaint_photos/' + complaintId &&
+        getAfter(/databases/$(database)/documents/complaints/$(complaintId)).data.studentId == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/complaints/$(complaintId)).data.blockId == request.resource.data.blockId &&
+        request.resource.data.contentType == 'image/jpeg' &&
         request.resource.data.dataUrl is string &&
         request.resource.data.dataUrl.size() > 0 &&
-        request.resource.data.dataUrl.size() <= 700000 &&
-        request.resource.data.dataUrl.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$') &&
-        request.resource.data.createdAt is timestamp &&
+        request.resource.data.dataUrl.size() <= 650000 &&
+        request.resource.data.dataUrl.matches('^data:image/jpeg;base64,/9j/[A-Za-z0-9+/]+={0,2}$') &&
+        request.resource.data.createdAt == request.time &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'student' &&
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.approvalStatus == 'approved' &&
@@ -380,7 +434,8 @@ service cloud.firestore {
 
       allow delete: if isValidId(complaintId) &&
         'blockId' in resource.data &&
-        isChiefOf(resource.data.blockId);
+        isChiefOf(resource.data.blockId) &&
+        !existsAfter(/databases/$(database)/documents/complaints/$(complaintId));
     }
 
     // Users collection:
@@ -390,7 +445,12 @@ service cloud.firestore {
       allow read: if isOwner(userId) ||
         ('blockId' in resource.data && isWardenOf(resource.data.blockId));
 
-      allow create: if isOwner(userId) &&
+      allow create: if isOwner(userId) && hasVerifiedEmail() &&
+        validProfile(request.resource.data) &&
+        request.resource.data.email.lower() == authEmailLower() &&
+        request.resource.data.keys().hasOnly(['uid','role','studentId','name','email','phone','room','rollNo','course',
+          'hostelName','block','hostelCode','blockId','profileCompleted','designation','duties','updatedAt',
+          'approvalStatus','joinRequestedAt']) &&
         isValidId(userId) &&
         !('level' in request.resource.data) &&
         !('staffId' in request.resource.data) &&
@@ -399,8 +459,9 @@ service cloud.firestore {
         (
           (
             request.resource.data.role == 'student' &&
+            !('duties' in request.resource.data) && !('designation' in request.resource.data) &&
             request.resource.data.studentId == request.auth.uid &&
-            (!('approvalStatus' in request.resource.data) || request.resource.data.approvalStatus == 'pending') &&
+            !('approvalStatus' in request.resource.data) &&
             (
               !('email' in request.resource.data) ||
               (
@@ -431,12 +492,18 @@ service cloud.firestore {
           )
         );
 
-      allow update: if isValidId(userId) && (
+      allow update: if isValidId(userId) && hasVerifiedEmail() && validProfile(request.resource.data) && (
         // 1. Student updating own profile under strict approval state machine
         (
           isOwner(userId) &&
           resource.data.role == 'student' &&
           resource.data.get('approvalStatus', '') != 'blocked' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name','phone','room','course','rollNo','hostelName','hostelCode','block','blockId',
+            'profileCompleted','updatedAt','approvalStatus','joinRequestedAt','rejectedReason'
+          ]) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['rejectedReason']) ||
+            (request.resource.data.rejectedReason == '' && request.resource.data.approvalStatus == 'pending')) &&
           !request.resource.data.diff(resource.data).affectedKeys().hasAny([
             'role', 'uid', 'studentId', 'email', 'level', 'staffId', 'isSubStaff',
             'approvedAt', 'approvedBy', 'blockedReason', 'blockedAt', 'blockedBy',
@@ -446,6 +513,7 @@ service cloud.firestore {
             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['approvalStatus']) ||
             (
               request.resource.data.approvalStatus == 'pending' &&
+              getAfter(/databases/$(database)/documents/join_requests/$(userId + '_' + request.resource.data.hostelCode)).data.status == 'pending' &&
               (!('approvalStatus' in resource.data) || resource.data.approvalStatus == null || resource.data.approvalStatus == 'rejected')
             )
           ) &&
@@ -465,6 +533,9 @@ service cloud.firestore {
         (
           isOwner(userId) &&
           resource.data.role == 'warden' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name','phone','hostelName','hostelCode','block','blockId','profileCompleted','updatedAt','designation','duties'
+          ]) &&
           !request.resource.data.diff(resource.data).affectedKeys().hasAny([
             'role', 'uid', 'email', 'level', 'staffId', 'isSubStaff'
           ]) &&
@@ -552,8 +623,8 @@ service cloud.firestore {
       allow read: if (isSignedIn() && resource.data.studentId == request.auth.uid) ||
         ('blockId' in resource.data && isWardenOf(resource.data.blockId));
 
-      allow create: if isSignedIn() &&
-        isValidId(requestId) &&
+      allow create: if hasVerifiedEmail() &&
+        isValidId(requestId) && validJoinRequest(request.resource.data, requestId) &&
         request.resource.data.studentId == request.auth.uid &&
         request.resource.data.hostelCode is string &&
         request.resource.data.hostelCode.size() > 0 &&
@@ -572,7 +643,8 @@ service cloud.firestore {
         (
           isSignedIn() &&
           resource.data.studentId == request.auth.uid &&
-          resource.data.status == 'rejected' &&
+          resource.data.status == 'rejected' && validJoinRequest(request.resource.data, requestId) &&
+          get(/databases/$(database)/documents/hostels/$(resource.data.hostelCode)).data.active == true &&
           request.resource.data.status == 'pending' &&
           request.resource.data.studentId == resource.data.studentId &&
           request.resource.data.hostelCode == resource.data.hostelCode &&
@@ -585,9 +657,11 @@ service cloud.firestore {
         (
           'blockId' in resource.data &&
           isChiefOf(resource.data.blockId) &&
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-            'id', 'studentId', 'blockId', 'hostelCode', 'role', 'level', 'email', 'uid'
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status','blockedReason','blockedAt','blockedBy','reviewedAt','reviewedBy','rejectionReason'
           ]) &&
+          optionalText(request.resource.data, 'blockedReason', 1000) &&
+          optionalText(request.resource.data, 'rejectionReason', 1000) &&
           (
             (resource.data.status == 'pending' && request.resource.data.status in ['approved', 'rejected', 'blocked']) ||
             (resource.data.status == 'rejected' && request.resource.data.status == 'blocked') ||
@@ -612,16 +686,15 @@ service cloud.firestore {
       allow create: if isValidId(staffId) &&
         isChiefOf(request.resource.data.blockId) &&
         request.resource.data.id == staffId &&
-        request.resource.data.email is string &&
-        request.resource.data.name is string &&
+        shortText(request.resource.data.email, 254) &&
+        shortText(request.resource.data.name, 128) &&
+        optionalText(request.resource.data, 'duties', 1000) &&
         request.resource.data.status in ['active', 'inactive'];
 
       allow update: if isValidId(staffId) &&
         'blockId' in resource.data &&
         isChiefOf(resource.data.blockId) &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          'id', 'blockId', 'email', 'role', 'level', 'uid'
-        ]) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
         request.resource.data.status in ['active', 'inactive'];
 
       allow delete: if isValidId(staffId) &&
@@ -631,11 +704,12 @@ service cloud.firestore {
 
     // Hostels directory and rotatable join codes (blockId stays constant across rotations):
     match /hostels/{hostelCode} {
-      allow get: if isSignedIn();
+      allow get: if hasVerifiedEmail() && (resource == null || resource.data.active == true || isWardenOf(resource.data.blockId));
       allow list: if 'blockId' in resource.data && isWardenOf(resource.data.blockId);
 
       allow create: if isValidId(hostelCode) &&
         request.resource.data.code == hostelCode &&
+        shortText(request.resource.data.name, 128) && request.resource.data.active is bool &&
         isValidId(request.resource.data.blockId) &&
         (
           isChiefOf(request.resource.data.blockId) ||

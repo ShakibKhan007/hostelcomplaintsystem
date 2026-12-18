@@ -1,3 +1,4 @@
+import { csvCell } from '../security';
 import React, { useState, useEffect } from 'react';
 import { WardenUser, StudentUser, Complaint } from '../types';
 import {
@@ -99,23 +100,17 @@ export const BlockStudentsView: React.FC<BlockStudentsViewProps> = ({
     if (students.length === 0) return;
     const headers = ['Name', 'Room', 'Roll No', 'Course', 'Email', 'Phone', 'Hostel Code', 'Status'];
     const rows = students.map((s) => [
-      `"${s.name}"`,
-      `"${s.room || ''}"`,
-      `"${s.rollNo || ''}"`,
-      `"${s.course || ''}"`,
-      `"${s.email || ''}"`,
-      `"${s.phone || ''}"`,
-      `"${s.hostelCode || ''}"`,
-      `"${s.approvalStatus || 'approved'}"`,
+      s.name, s.room, s.rollNo, s.course, s.email, s.phone, s.hostelCode, s.approvalStatus || 'approved',
     ]);
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const csv = '\ufeff' + [headers, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n');
+    const encodedUri = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
     link.setAttribute('download', `${hostelCode}_students_roster_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(encodedUri);
   };
 
   // Only display verified, approved students in the official block roster

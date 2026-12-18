@@ -1,5 +1,7 @@
 import {
   collection,
+  writeBatch,
+  getDocFromServer,
   doc,
   getDoc,
   setDoc,
@@ -13,7 +15,7 @@ import {
 } from 'firebase/firestore';
 import { db, auth, handleFirestoreError, OperationType } from '../firebase';
 import { Complaint, AuthUser, StudentUser } from '../types';
-import { MAX_COMPLAINT_PHOTO_URL_LENGTH } from './storageService';
+import { FIRESTORE_PHOTO_URI_PREFIX, validJpeg } from './storageService';
 
 const COMPLAINTS_COLLECTION = 'complaints';
 const USERS_COLLECTION = 'users';
@@ -27,7 +29,6 @@ export interface EmailRoleLock {
   staffId?: string;
   uid?: string;
   hostelCode?: string;
-  setupCode?: string;
   lockedAt: string;
 }
 
@@ -145,15 +146,14 @@ export function subscribeComplaints(
  * Save / Create a new complaint in Firestore
  * Enforces serverTimestamp() and derives studentId from authenticated user
  */
-export async function createComplaintInDb(complaint: Complaint): Promise<void> {
-  const currentUid = auth.currentUser?.uid || complaint.studentId || 'resident-user';
+export async function createComplaintInDb(complaint: Complaint, photoData?: string): Promise<void> {
+  const currentUid = auth.currentUser?.uid;
+  if (!currentUid || currentUid !== complaint.studentId) throw new Error('Please sign in again.');
 
   // Ensure that if user is a student, their approval status is 'approved'
   const userProfile = await getUserProfileFromDb(currentUid);
-  if (userProfile && userProfile.role === 'student') {
-    if ((userProfile as StudentUser).approvalStatus !== 'approved') {
-      throw new Error('Your hostel join request is still awaiting warden approval. You cannot submit complaints until accepted.');
-    }
+  if (userProfile?.role !== 'student' || userProfile.approvalStatus !== 'approved') {
+    throw new Error('An approved resident account is required to file a complaint.');
   }
 
   const path = `${COMPLAINTS_COLLECTION}/${complaint.id}`;
@@ -225,22 +225,20 @@ export async function createComplaintInDb(complaint: Complaint): Promise<void> {
     if (complaint.block?.trim()) {
       dataToSave.block = complaint.block.trim().slice(0, 128);
     }
-    if (complaint.photoUrl?.trim()) {
-      const completePhotoUrl = complaint.photoUrl.trim();
-      if (completePhotoUrl.startsWith('blob:')) {
-        throw new Error(
-          'Invalid complaint photo URL: temporary local blob preview URLs cannot be saved.'
-        );
+    const batch = writeBatch(db);
+    if (photoData || complaint.photoUrl) {
+      if (!validJpeg(photoData) || complaint.photoUrl !== FIRESTORE_PHOTO_URI_PREFIX + complaint.id) {
+        throw new Error('Invalid photo attachment.');
       }
-      if (completePhotoUrl.length > MAX_COMPLAINT_PHOTO_URL_LENGTH) {
-        throw new Error(
-          `Complaint photo URL exceeds maximum allowed length (${MAX_COMPLAINT_PHOTO_URL_LENGTH} characters).`
-        );
-      }
-      dataToSave.photoUrl = completePhotoUrl;
+      dataToSave.photoUrl = complaint.photoUrl;
+      batch.set(doc(db, 'complaint_photos', complaint.id), {
+        id: complaint.id, studentId: currentUid, blockId: dataToSave.blockId,
+        dataUrl: photoData, contentType: 'image/jpeg', createdAt: serverTimestamp(),
+      });
     }
-
-    await setDoc(docRef, dataToSave);
+    batch.set(doc(db, 'complaint_limits', currentUid), { ticketId: complaint.id, submittedAt: serverTimestamp() });
+    batch.set(docRef, dataToSave);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -290,8 +288,13 @@ export async function deleteComplaintInDb(complaintId: string): Promise<void> {
   const path = `${COMPLAINTS_COLLECTION}/${complaintId}`;
   try {
     const docRef = doc(db, COMPLAINTS_COLLECTION, complaintId);
-    await deleteDoc(docRef);
-    await deleteDoc(doc(db, 'complaint_photos', complaintId)).catch(() => {});
+    const snap = await getDocFromServer(docRef);
+    const batch = writeBatch(db);
+    if (snap.data()?.photoUrl === FIRESTORE_PHOTO_URI_PREFIX + complaintId) {
+      batch.delete(doc(db, 'complaint_photos', complaintId));
+    }
+    batch.delete(docRef);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -332,10 +335,7 @@ export async function saveUserProfileToDb(user: AuthUser, email?: string): Promi
       if (stu.course) profileData.course = stu.course;
       if (stu.approvalStatus) profileData.approvalStatus = stu.approvalStatus;
       if (stu.joinRequestedAt) profileData.joinRequestedAt = stu.joinRequestedAt;
-      if (stu.rejectedReason) profileData.rejectedReason = stu.rejectedReason;
-      if (stu.blockedReason) profileData.blockedReason = stu.blockedReason;
-      if (stu.blockedAt) profileData.blockedAt = stu.blockedAt;
-      if (stu.blockedBy) profileData.blockedBy = stu.blockedBy;
+      // Only the reviewing warden writes approval details.
     } else if (user.role === 'warden') {
       const war = user as any;
       if (war.designation) profileData.designation = war.designation;
@@ -356,7 +356,7 @@ export async function getUserProfileFromDb(userId: string): Promise<AuthUser | n
   const path = `${USERS_COLLECTION}/${userId}`;
   try {
     const docRef = doc(db, USERS_COLLECTION, userId);
-    const snap = await getDoc(docRef);
+    const snap = await getDocFromServer(docRef);
     if (!snap.exists()) return null;
     const data = snap.data();
     if (data.role === 'warden') {
@@ -406,7 +406,7 @@ export async function getUserProfileFromDb(userId: string): Promise<AuthUser | n
 
 /**
  * Read display/assignment hints for an existing warden /users/{uid} record missing /email_roles.
- * Used only during first-time Master Code verification/linking; authorization is enforced by rules.
+ * Used only during first-time master code verification/linking; authorization is enforced by rules.
  */
 export async function getWardenUserHintsFromDb(userId: string): Promise<WardenUserHints | null> {
   if (!userId) return null;
@@ -442,7 +442,7 @@ export async function getEmailRoleLock(rawEmail: string): Promise<EmailRoleLock 
 
   try {
     const lockRef = doc(db, EMAIL_ROLES_COLLECTION, cleanEmail);
-    const snap = await getDoc(lockRef);
+    const snap = await getDocFromServer(lockRef);
     if (!snap.exists()) return null;
     const data = snap.data();
     return {
@@ -453,12 +453,10 @@ export async function getEmailRoleLock(rawEmail: string): Promise<EmailRoleLock 
       staffId: data.staffId,
       uid: data.uid,
       hostelCode: data.hostelCode,
-      setupCode: data.setupCode,
       lockedAt: data.lockedAt || new Date().toISOString(),
     };
   } catch (err) {
-    console.warn('Could not read email role lock:', err);
-    return null;
+    handleFirestoreError(err, OperationType.GET, null);
   }
 }
 
@@ -475,7 +473,6 @@ export async function ensureEmailRoleLock(
     blockId?: string;
     staffId?: string;
     hostelCode?: string;
-    setupCode?: string;
   }
 ): Promise<{
   success: boolean;
@@ -512,7 +509,6 @@ export async function ensureEmailRoleLock(
     if (metadata?.blockId) payload.blockId = metadata.blockId;
     if (metadata?.staffId) payload.staffId = metadata.staffId;
     if (metadata?.hostelCode) payload.hostelCode = metadata.hostelCode;
-    if (metadata?.setupCode) payload.setupCode = metadata.setupCode;
 
     await setDoc(doc(db, EMAIL_ROLES_COLLECTION, cleanEmail), payload);
 
@@ -526,7 +522,6 @@ export async function ensureEmailRoleLock(
         staffId: metadata?.staffId,
         uid: metadata?.uid,
         hostelCode: metadata?.hostelCode,
-        setupCode: metadata?.setupCode,
         lockedAt: now,
       },
     };

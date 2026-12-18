@@ -1,7 +1,10 @@
+import { masterCodeProof } from '../security';
 import {
+  Bytes,
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -21,25 +24,8 @@ import { getEmailRoleLock, ensureEmailRoleLock } from './complaintsService';
 export function generateRandomJoinCode(prefix = 'BLK'): string {
   const cleanPrefix = prefix.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 5) || 'BLK';
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let randomChars = '';
-
-  if (typeof window !== 'undefined' && window.crypto && window.crypto.getRandomValues) {
-    const array = new Uint8Array(4);
-    window.crypto.getRandomValues(array);
-    for (let i = 0; i < 4; i++) {
-      randomChars += chars[array[i] % chars.length];
-    }
-    const numArr = new Uint16Array(1);
-    window.crypto.getRandomValues(numArr);
-    const randomDigits = 100 + (numArr[0] % 900);
-    return `${cleanPrefix}-${randomChars}${randomDigits}`;
-  }
-
-  for (let i = 0; i < 4; i++) {
-    randomChars += chars[Math.floor(Math.random() * chars.length)];
-  }
-  const randomDigits = Math.floor(100 + Math.random() * 900);
-  return `${cleanPrefix}-${randomChars}${randomDigits}`;
+  const random = crypto.getRandomValues(new Uint8Array(10));
+  return cleanPrefix + '-' + Array.from(random, n => chars[n % chars.length]).join('');
 }
 
 /**
@@ -83,7 +69,8 @@ export async function rotateHostelJoinCode(
     const hostelName = warden.hostelName || warden.block || `Hostel ${newCode}`;
 
     // 1. Register new active join code pointing to the SAME immutable blockId
-    await setDoc(targetRef, {
+    const rotation = writeBatch(db);
+    rotation.set(targetRef, {
       code: newCode,
       blockId: warden.blockId,
       name: hostelName,
@@ -95,31 +82,16 @@ export async function rotateHostelJoinCode(
       createdAt: new Date().toISOString(),
     });
 
-    // 2. Deactivate the old join code without changing its blockId
+    // Never expose the replacement code in the previous directory entry.
     if (oldCode) {
-      try {
-        const oldRef = doc(db, 'hostels', oldCode);
-        await updateDoc(oldRef, {
-          active: false,
-          rotatedTo: newCode,
-          invalidatedAt: new Date().toISOString(),
-        });
-      } catch (err) {
-        console.warn('Could not invalidate old hostel doc:', err);
-      }
-    }
-
-    // 3. Update the chief warden's display hostelCode in /users (never modifying blockId)
-    try {
-      const wardenRef = doc(db, 'users', warden.id);
-      await updateDoc(wardenRef, {
-        hostelCode: newCode,
-        hostelName,
-        updatedAt: new Date().toISOString(),
+      rotation.update(doc(db, 'hostels', oldCode), {
+        active: false, invalidatedAt: new Date().toISOString(),
       });
-    } catch (err) {
-      console.warn('Could not update warden user doc:', err);
     }
+    rotation.update(doc(db, 'users', warden.id), {
+      hostelCode: newCode, hostelName, updatedAt: new Date().toISOString(),
+    });
+    await rotation.commit();
 
     return { success: true, code: newCode };
   } catch (err: any) {
@@ -176,10 +148,11 @@ export async function submitStudentJoinRequest(
       createdAt: new Date().toISOString(),
     };
 
-    await setDoc(requestRef, requestData);
+    const joinBatch = writeBatch(db);
+    joinBatch.set(requestRef, requestData);
 
     const studentRef = doc(db, 'users', student.id);
-    await updateDoc(studentRef, {
+    joinBatch.update(studentRef, {
       blockId: hostel.blockId,
       hostelCode: cleanCode,
       hostelName: resolvedHostelName,
@@ -188,6 +161,7 @@ export async function submitStudentJoinRequest(
       rejectedReason: '',
     });
 
+    await joinBatch.commit();
     return { success: true, blockId: hostel.blockId };
   } catch (err: any) {
     console.warn('Error submitting student join request:', err);
@@ -715,7 +689,7 @@ export async function getStaffMemberByEmail(rawEmail: string): Promise<StaffMemb
   const directId = `staff_${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
 
   try {
-    const directDoc = await getDoc(doc(db, 'staff', directId));
+    const directDoc = await getDocFromServer(doc(db, 'staff', directId));
     if (directDoc.exists()) {
       const d = directDoc.data();
       return {
@@ -775,20 +749,7 @@ export async function checkJoinCodeAvailability(
 }
 
 function generateUniqueBlockId(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let suffix = '';
-  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
-    const arr = new Uint8Array(6);
-    window.crypto.getRandomValues(arr);
-    for (let i = 0; i < 6; i++) {
-      suffix += chars[arr[i] % chars.length];
-    }
-  } else {
-    for (let i = 0; i < 6; i++) {
-      suffix += chars[Math.floor(Math.random() * chars.length)];
-    }
-  }
-  return `BLK-${Date.now().toString(36).toUpperCase().slice(-4)}${suffix}`;
+  return 'BLK-' + crypto.randomUUID();
 }
 
 function isPermissionDeniedError(err: any): boolean {
@@ -804,7 +765,7 @@ function isPermissionDeniedError(err: any): boolean {
 
 /**
  * Atomically create a brand-new hostel block and provision the authenticated Google user
- * as its Chief Warden, gated by the rule-verified Warden Master Code (or active /block_setup_codes).
+ * as its Chief Warden, gated by the rule-verified Warden Master Code.
  */
 export async function createChiefWardenBlock(params: {
   uid: string;
@@ -851,14 +812,13 @@ export async function createChiefWardenBlock(params: {
     const blockId = generateUniqueBlockId();
     const now = new Date().toISOString();
 
-    // Step 1: Minimal atomic batch for /blocks + /email_roles (verified by Master Code rule)
+
     const authBatch = writeBatch(db);
     authBatch.set(doc(db, 'blocks', blockId), {
       blockId,
       name: cleanBlockName,
       createdByUid: params.uid,
       createdByEmail: cleanEmail,
-      setupCode: cleanSetupCode,
       createdAt: now,
     });
     authBatch.set(doc(db, 'email_roles', cleanEmail), {
@@ -866,14 +826,11 @@ export async function createChiefWardenBlock(params: {
       level: 'chief',
       blockId,
       hostelCode: cleanJoinCode,
-      setupCode: cleanSetupCode,
+      masterProof: Bytes.fromUint8Array(await masterCodeProof(cleanSetupCode, params.uid)),
       lockedAt: now,
     });
-    await authBatch.commit();
 
-    // Step 2: Now authorized directly as Chief of blockId — create /hostels + /users profile
-    const setupBatch = writeBatch(db);
-    setupBatch.set(doc(db, 'hostels', cleanJoinCode), {
+    authBatch.set(doc(db, 'hostels', cleanJoinCode), {
       code: cleanJoinCode,
       blockId,
       name: cleanBlockName,
@@ -884,7 +841,7 @@ export async function createChiefWardenBlock(params: {
       createdAt: now,
       updatedAt: now,
     });
-    setupBatch.set(doc(db, 'users', params.uid), {
+    authBatch.set(doc(db, 'users', params.uid), {
       uid: params.uid,
       role: 'warden',
       name: cleanWardenName,
@@ -897,7 +854,7 @@ export async function createChiefWardenBlock(params: {
       profileCompleted: true,
       updatedAt: now,
     });
-    await setupBatch.commit();
+    await authBatch.commit();
 
     const warden: WardenUser = {
       id: params.uid,
@@ -921,7 +878,7 @@ export async function createChiefWardenBlock(params: {
       return {
         success: false,
         error:
-          'Invalid Warden Master Code (or this email/join code is already registered). Please verify the Master Code and try again.',
+          'Invalid Warden Master Code (or this email/join code is already registered). Please verify the master code and try again.',
       };
     }
     return {
@@ -1002,22 +959,23 @@ export async function linkExistingWardenWithMasterCode(params: {
         normalizeHostelCode(existingBlockId) ||
         'BLOCK-A';
 
-      const existingHostel = await getDoc(doc(db, 'hostels', cleanJoinCode));
+      const existingHostel = await getDocFromServer(doc(db, 'hostels', cleanJoinCode));
+      if (existingHostel.exists() && existingHostel.data().blockId !== existingBlockId) {
+        return { success: false, error: 'This join code belongs to another block.' };
+      }
 
-      // Step 1: Create /email_roles/{email} verified by Master Code rule
-      await setDoc(doc(db, 'email_roles', cleanEmail), {
+      const authBatch = writeBatch(db);
+      authBatch.set(doc(db, 'email_roles', cleanEmail), {
         role: 'warden',
         level: 'chief',
         blockId: existingBlockId,
         hostelCode: cleanJoinCode,
-        setupCode: cleanMasterCode,
+        masterProof: Bytes.fromUint8Array(await masterCodeProof(cleanMasterCode, params.uid)),
         lockedAt: now,
       });
 
-      // Step 2: Update display profile & ensure join code doc exists (authorized as Chief)
-      const setupBatch = writeBatch(db);
       if (!existingHostel.exists()) {
-        setupBatch.set(doc(db, 'hostels', cleanJoinCode), {
+        authBatch.set(doc(db, 'hostels', cleanJoinCode), {
           code: cleanJoinCode,
           blockId: existingBlockId,
           name: cleanBlockName,
@@ -1041,8 +999,8 @@ export async function linkExistingWardenWithMasterCode(params: {
       };
       if (cleanPhone) userUpdate.phone = cleanPhone;
 
-      setupBatch.update(doc(db, 'users', params.uid), userUpdate);
-      await setupBatch.commit();
+      authBatch.update(doc(db, 'users', params.uid), userUpdate);
+      await authBatch.commit();
 
       return {
         success: true,
@@ -1088,14 +1046,13 @@ export async function linkExistingWardenWithMasterCode(params: {
 
     const blockId = generateUniqueBlockId();
 
-    // Step 1: Minimal atomic batch for /blocks + /email_roles (verified by Master Code rule)
+
     const authBatch = writeBatch(db);
     authBatch.set(doc(db, 'blocks', blockId), {
       blockId,
       name: cleanBlockName,
       createdByUid: params.uid,
       createdByEmail: cleanEmail,
-      setupCode: cleanMasterCode,
       createdAt: now,
     });
     authBatch.set(doc(db, 'email_roles', cleanEmail), {
@@ -1103,14 +1060,11 @@ export async function linkExistingWardenWithMasterCode(params: {
       level: 'chief',
       blockId,
       hostelCode: cleanJoinCode,
-      setupCode: cleanMasterCode,
+      masterProof: Bytes.fromUint8Array(await masterCodeProof(cleanMasterCode, params.uid)),
       lockedAt: now,
     });
-    await authBatch.commit();
 
-    // Step 2: Authorized directly as Chief of blockId — register join code & initialize blockId on /users
-    const setupBatch = writeBatch(db);
-    setupBatch.set(doc(db, 'hostels', cleanJoinCode), {
+    authBatch.set(doc(db, 'hostels', cleanJoinCode), {
       code: cleanJoinCode,
       blockId,
       name: cleanBlockName,
@@ -1134,8 +1088,8 @@ export async function linkExistingWardenWithMasterCode(params: {
     };
     if (cleanPhone) userUpdate.phone = cleanPhone;
 
-    setupBatch.update(doc(db, 'users', params.uid), userUpdate);
-    await setupBatch.commit();
+    authBatch.update(doc(db, 'users', params.uid), userUpdate);
+    await authBatch.commit();
 
     return {
       success: true,
@@ -1161,7 +1115,7 @@ export async function linkExistingWardenWithMasterCode(params: {
       return {
         success: false,
         error:
-          'Invalid Warden Master Code (or your account is already locked to another role). Please verify the Master Code and try again.',
+          'Invalid Warden Master Code (or your account is already locked to another role). Please verify the master code and try again.',
       };
     }
     return {

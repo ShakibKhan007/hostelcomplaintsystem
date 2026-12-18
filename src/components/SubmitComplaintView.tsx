@@ -4,9 +4,11 @@ import { CATEGORIES } from '../data/mockData';
 import { auth } from '../firebase';
 import {
   ALLOWED_COMPLAINT_PHOTO_ACCEPT,
-  MAX_COMPLAINT_PHOTO_SIZE_ERROR,
   UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR,
-  uploadComplaintPhoto,
+  compressImageFileToDataUrl,
+  validJpeg,
+  matchesPhotoSignature,
+  FIRESTORE_PHOTO_URI_PREFIX,
   validateComplaintPhoto,
 } from '../services/storageService';
 import { StudentPendingApprovalView } from './StudentPendingApprovalView';
@@ -25,84 +27,48 @@ import { motion } from 'motion/react';
 
 interface SubmitComplaintViewProps {
   currentUser: AuthUser | null;
-  onSubmit: (complaint: Complaint) => Promise<void> | void;
+  onSubmit: (complaint: Complaint, photoData?: string) => Promise<void> | void;
   onGoToComplaints: () => void;
 }
 
 export async function submitComplaintWithOptionalPhoto(params: {
   complaint: Omit<Complaint, 'photoUrl'>;
   selectedPhotoFile: File | null;
-  uploadedPhotoUrl?: string;
-  onPhotoUploaded?: (downloadUrl: string) => void;
-  uploadPhoto?: (
-    complaintId: string,
-    file: File,
-    meta?: { studentId?: string; blockId?: string }
-  ) => Promise<string>;
+  preparedPhoto?: string;
+  onPhotoPrepared?: (photoData: string) => void;
+  preparePhoto?: (file: File) => Promise<string>;
   onStatusChange?: (status: string) => void;
-  onSubmit: (complaint: Complaint) => Promise<void> | void;
+  onSubmit: (complaint: Complaint, photoData?: string) => Promise<void> | void;
 }): Promise<Complaint> {
   const {
     complaint,
     selectedPhotoFile,
-    uploadedPhotoUrl,
-    onPhotoUploaded,
-    uploadPhoto = uploadComplaintPhoto,
+    preparedPhoto,
+    onPhotoPrepared,
+    preparePhoto = compressImageFileToDataUrl,
     onStatusChange,
     onSubmit,
   } = params;
 
-  let resolvedStorageUrl: string | undefined = undefined;
-
+  let photoData: string | undefined;
   if (selectedPhotoFile) {
     const validation = validateComplaintPhoto(selectedPhotoFile);
-    if (!validation.valid) {
-      throw new Error(validation.error);
-    }
-
-    const existingTrimmed = uploadedPhotoUrl?.trim();
-    if (existingTrimmed && !existingTrimmed.startsWith('blob:')) {
-      resolvedStorageUrl = existingTrimmed;
-    } else {
-      onStatusChange?.('Uploading photo proof to secure cloud storage...');
-      try {
-        const rawUrl = await uploadPhoto(complaint.id, selectedPhotoFile, {
-          studentId: complaint.studentId,
-          blockId: complaint.blockId,
-        });
-        const trimmedUrl = typeof rawUrl === 'string' ? rawUrl.trim() : '';
-        if (!trimmedUrl || trimmedUrl.startsWith('blob:')) {
-          throw new Error('Storage did not return a valid download URL.');
-        }
-        resolvedStorageUrl = trimmedUrl;
-        onPhotoUploaded?.(trimmedUrl);
-      } catch (uploadErr: any) {
-        console.error('Storage upload failed:', uploadErr);
-        const rawMessage = typeof uploadErr?.message === 'string' ? uploadErr.message : '';
-        if (
-          rawMessage === MAX_COMPLAINT_PHOTO_SIZE_ERROR ||
-          rawMessage === UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR
-        ) {
-          throw new Error(rawMessage);
-        }
-        const reason =
-          uploadErr?.code === 'storage/unauthorized'
-            ? 'Upload was rejected by storage permissions.'
-            : rawMessage || 'Could not upload the selected photo.';
-        throw new Error(
-          `Photo upload failed: ${reason} Your complaint details are preserved—please retry or remove the photo to submit without it.`
-        );
-      }
+    if (!validation.valid) throw new Error(validation.error);
+    onStatusChange?.('Preparing private photo...');
+    try {
+      photoData = preparedPhoto || await preparePhoto(selectedPhotoFile);
+      if (!validJpeg(photoData)) throw new Error('Invalid photo.');
+      if (!preparedPhoto) onPhotoPrepared?.(photoData);
+    } catch {
+      throw new Error('Photo upload failed: Please retry or remove the photo to submit without it. Your complaint details are preserved.');
     }
   }
-
   onStatusChange?.('Recording complaint in cloud database...');
   const finalComplaint: Complaint = {
     ...complaint,
-    photoUrl: resolvedStorageUrl,
+    photoUrl: photoData ? FIRESTORE_PHOTO_URI_PREFIX + complaint.id : undefined,
   };
-
-  await onSubmit(finalComplaint);
+  await onSubmit(finalComplaint, photoData);
   return finalComplaint;
 }
 
@@ -135,15 +101,15 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
   const [category, setCategory] = useState<ComplaintCategory>('Plumbing');
   const [priority, setPriority] = useState<ComplaintPriority>('Medium');
 
-  // Photo management via Firebase Storage (photoPreviewUrl is a local blob URL for preview only)
+  // Photo management via private Firestore documents (photoPreviewUrl is a local blob URL for preview only)
   const [selectedPhotoFile, setSelectedPhotoFile] = useState<File | null>(null);
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
-  // Keep a stable draft complaint ID and uploaded download URL across retries so retrying never creates duplicates
+  // Keep a stable draft complaint ID and compressed photo across retries so retrying never creates duplicates
   const pendingComplaintIdRef = React.useRef<string | null>(null);
-  const uploadedPhotoCacheRef = React.useRef<{
+  const preparedPhotoCacheRef = React.useRef<{
     complaintId: string;
     file: File;
-    downloadUrl: string;
+    photoData: string;
   } | null>(null);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -193,7 +159,7 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
     );
   }
 
-  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     // Reset input value so selecting the same file again triggers onChange
     e.target.value = '';
@@ -205,10 +171,11 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
       return;
     }
 
-    if (photoPreviewUrl) {
-      URL.revokeObjectURL(photoPreviewUrl);
+    if (!await matchesPhotoSignature(file).catch(() => false)) {
+      setErrorMessage(UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR);
+      return;
     }
-    uploadedPhotoCacheRef.current = null;
+    preparedPhotoCacheRef.current = null;
     setSelectedPhotoFile(file);
     const objectUrl = URL.createObjectURL(file);
     setPhotoPreviewUrl(objectUrl);
@@ -219,7 +186,7 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
     if (photoPreviewUrl) {
       URL.revokeObjectURL(photoPreviewUrl);
     }
-    uploadedPhotoCacheRef.current = null;
+    preparedPhotoCacheRef.current = null;
     setSelectedPhotoFile(null);
     setPhotoPreviewUrl(null);
     setErrorMessage('');
@@ -253,7 +220,7 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
       }
 
       if (!pendingComplaintIdRef.current) {
-        pendingComplaintIdRef.current = `CMP-${Date.now().toString().slice(-4)}`;
+        pendingComplaintIdRef.current = `CMP-${crypto.randomUUID()}`;
       }
       const complaintId = pendingComplaintIdRef.current;
 
@@ -264,9 +231,9 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
 
       const cachedUploadUrl =
         selectedPhotoFile &&
-        uploadedPhotoCacheRef.current?.complaintId === complaintId &&
-        uploadedPhotoCacheRef.current?.file === selectedPhotoFile
-          ? uploadedPhotoCacheRef.current.downloadUrl
+        preparedPhotoCacheRef.current?.complaintId === complaintId &&
+        preparedPhotoCacheRef.current?.file === selectedPhotoFile
+          ? preparedPhotoCacheRef.current.photoData
           : undefined;
 
       await submitComplaintWithOptionalPhoto({
@@ -291,13 +258,13 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
           block: studentBlock,
         },
         selectedPhotoFile,
-        uploadedPhotoUrl: cachedUploadUrl,
-        onPhotoUploaded: (downloadUrl) => {
+        preparedPhoto: cachedUploadUrl,
+        onPhotoPrepared: (photoData) => {
           if (selectedPhotoFile) {
-            uploadedPhotoCacheRef.current = {
+            preparedPhotoCacheRef.current = {
               complaintId,
               file: selectedPhotoFile,
-              downloadUrl,
+              photoData,
             };
           }
         },
@@ -306,7 +273,7 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
       });
 
       pendingComplaintIdRef.current = null;
-      uploadedPhotoCacheRef.current = null;
+      preparedPhotoCacheRef.current = null;
       setSubmittedId(complaintId);
 
       if (!isStudent) {
@@ -321,7 +288,7 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
     } catch (err: any) {
       console.error('Submission error:', err);
       if (err.message?.includes('permission-denied') || err.message?.includes('PERMISSION_DENIED')) {
-        setErrorMessage('Permission denied: You can only file complaints for your own authenticated profile.');
+        setErrorMessage('Check your block approval and wait 10 seconds between submissions.');
       } else {
         setErrorMessage(err.message || 'Failed to submit complaint. Please check your connection and try again.');
       }
@@ -568,7 +535,7 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
             />
           </div>
 
-          {/* Photo Upload Attachment via Firebase Storage */}
+          {/* Photo Upload Attachment via private Firestore documents */}
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
               Attach Photo Proof (Cloud Storage)

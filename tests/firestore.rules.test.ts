@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, it, beforeAll, afterAll, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import {
   RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
 import {
+  Bytes,
   doc,
   getDoc,
   setDoc,
@@ -53,6 +55,19 @@ const STUDENT_A_FRESH_EMAIL = 'stu.a.fresh@hostel.edu';
 const STUDENT_B_PENDING_UID = 'student-b-pending';
 const STUDENT_B_PENDING_EMAIL = 'stu.b.pending@hostel.edu';
 
+const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+const masterKey = createHash('sha256').update('EMULATOR-ONLY').digest('hex');
+function proofFor(uid: string) {
+  return Bytes.fromUint8Array(createHash('sha256').update(masterKey + ':' + uid).digest());
+}
+
+function submitTicket(db: ReturnType<ReturnType<typeof studentCtx>['firestore']>, uid: string, id: string, data: Record<string, unknown>) {
+  return writeBatch(db)
+    .set(doc(db, 'complaint_limits', uid), {ticketId: id, submittedAt: serverTimestamp()})
+    .set(doc(db, 'complaints', id), data)
+    .commit();
+}
+
 function chiefACtx() {
   return testEnv.authenticatedContext(CHIEF_A_UID, {
     email: CHIEF_A_EMAIL,
@@ -92,13 +107,14 @@ async function seedBaseData() {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
 
+    await setDoc(doc(db, 'system_config', 'wardenMaster'), { masterKey });
+
     // Blocks registry
     await setDoc(doc(db, 'blocks', 'BLOCK-A'), {
       blockId: 'BLOCK-A',
       name: 'Block A (Boys Hostel)',
       createdByUid: CHIEF_A_UID,
       createdByEmail: CHIEF_A_EMAIL,
-      setupCode: 'LEGACY_MIGRATED',
       createdAt: '2026-01-01T00:00:00.000Z',
     });
     await setDoc(doc(db, 'blocks', 'BLOCK-B'), {
@@ -106,18 +122,7 @@ async function seedBaseData() {
       name: 'Block B (Girls Hostel)',
       createdByUid: CHIEF_B_UID,
       createdByEmail: CHIEF_B_EMAIL,
-      setupCode: 'LEGACY_MIGRATED',
       createdAt: '2026-01-01T00:00:00.000Z',
-    });
-
-    // Secret setup codes
-    await setDoc(doc(db, 'block_setup_codes', 'VALID-SETUP-2026'), {
-      active: true,
-      label: 'Standard Institutional Block Creation Code',
-    });
-    await setDoc(doc(db, 'block_setup_codes', 'INACTIVE-SETUP'), {
-      active: false,
-      label: 'Revoked Code',
     });
 
     // Hostels
@@ -328,7 +333,6 @@ async function seedBaseData() {
 describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => {
   beforeAll(async () => {
     setLogLevel('error');
-    const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
     testEnv = await initializeTestEnvironment({
       projectId: PROJECT_ID,
       firestore: {
@@ -491,7 +495,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     const dbStu = studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL).firestore();
 
     await assertSucceeds(
-      setDoc(doc(dbStu, 'complaints', 'CMP-NEW-1'), {
+      submitTicket(dbStu, STUDENT_A_APPROVED_UID, 'CMP-NEW-1', {
         id: 'CMP-NEW-1',
         student: 'Approved Student A',
         studentId: STUDENT_A_APPROVED_UID,
@@ -508,9 +512,11 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       })
     );
 
+    await testEnv.withSecurityRulesDisabled(ctx => deleteDoc(doc(ctx.firestore(), 'complaint_limits', STUDENT_A_APPROVED_UID)));
+
     // Wrong studentId
     await assertFails(
-      setDoc(doc(dbStu, 'complaints', 'CMP-BAD-1'), {
+      submitTicket(dbStu, STUDENT_A_APPROVED_UID, 'CMP-BAD-1', {
         id: 'CMP-BAD-1',
         student: 'Impersonator',
         studentId: STUDENT_A_PENDING_UID,
@@ -528,7 +534,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
 
     // Wrong blockId
     await assertFails(
-      setDoc(doc(dbStu, 'complaints', 'CMP-BAD-2'), {
+      submitTicket(dbStu, STUDENT_A_APPROVED_UID, 'CMP-BAD-2', {
         id: 'CMP-BAD-2',
         student: 'Approved Student A',
         studentId: STUDENT_A_APPROVED_UID,
@@ -546,7 +552,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
 
     // Status != New
     await assertFails(
-      setDoc(doc(dbStu, 'complaints', 'CMP-BAD-3'), {
+      submitTicket(dbStu, STUDENT_A_APPROVED_UID, 'CMP-BAD-3', {
         id: 'CMP-BAD-3',
         student: 'Approved Student A',
         studentId: STUDENT_A_APPROVED_UID,
@@ -564,7 +570,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
 
     // Extra unknown field
     await assertFails(
-      setDoc(doc(dbStu, 'complaints', 'CMP-BAD-4'), {
+      submitTicket(dbStu, STUDENT_A_APPROVED_UID, 'CMP-BAD-4', {
         id: 'CMP-BAD-4',
         student: 'Approved Student A',
         studentId: STUDENT_A_APPROVED_UID,
@@ -592,7 +598,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     for (const [uid, email] of cases) {
       const dbStu = studentCtx(uid, email).firestore();
       await assertFails(
-        setDoc(doc(dbStu, 'complaints', `CMP-${uid}`), {
+        submitTicket(dbStu, uid, `CMP-${uid}`, {
           id: `CMP-${uid}`,
           student: 'Test Student',
           studentId: uid,
@@ -623,23 +629,33 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     // missing -> pending (allowed)
     const dbFresh = studentCtx(STUDENT_A_FRESH_UID, STUDENT_A_FRESH_EMAIL).firestore();
     await assertSucceeds(
-      updateDoc(doc(dbFresh, 'users', STUDENT_A_FRESH_UID), {
+      writeBatch(dbFresh)
+        .set(doc(dbFresh, 'join_requests', STUDENT_A_FRESH_UID + '_JOIN-A-101'), {
+          id: STUDENT_A_FRESH_UID + '_JOIN-A-101', studentId: STUDENT_A_FRESH_UID, studentEmail: STUDENT_A_FRESH_EMAIL,
+          hostelCode: 'JOIN-A-101', blockId: 'BLOCK-A', status: 'pending',
+        })
+        .update(doc(dbFresh, 'users', STUDENT_A_FRESH_UID), {
         approvalStatus: 'pending',
         blockId: 'BLOCK-A',
         hostelCode: 'JOIN-A-101',
         room: 'A-109',
         profileCompleted: true,
-      })
+      }).commit()
     );
 
     // rejected -> pending (allowed)
     const dbRejected = studentCtx(STUDENT_A_REJECTED_UID, STUDENT_A_REJECTED_EMAIL).firestore();
     await assertSucceeds(
-      updateDoc(doc(dbRejected, 'users', STUDENT_A_REJECTED_UID), {
+      writeBatch(dbRejected)
+        .set(doc(dbRejected, 'join_requests', STUDENT_A_REJECTED_UID + '_JOIN-B-202'), {
+          id: STUDENT_A_REJECTED_UID + '_JOIN-B-202', studentId: STUDENT_A_REJECTED_UID, studentEmail: STUDENT_A_REJECTED_EMAIL,
+          hostelCode: 'JOIN-B-202', blockId: 'BLOCK-B', status: 'pending',
+        })
+        .update(doc(dbRejected, 'users', STUDENT_A_REJECTED_UID), {
         approvalStatus: 'pending',
         blockId: 'BLOCK-B',
         hostelCode: 'JOIN-B-202',
-      })
+      }).commit()
     );
 
     // blocked -> pending (denied)
@@ -679,17 +695,23 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
   it('10. Student can create join_requests only with id uid_hostelCode, status pending, matching blockId, and when not blocked', async () => {
     const dbFresh = studentCtx(STUDENT_A_FRESH_UID, STUDENT_A_FRESH_EMAIL).firestore();
 
-    // Valid
-    await assertSucceeds(
-      setDoc(doc(dbFresh, 'join_requests', `${STUDENT_A_FRESH_UID}_JOIN-A-101`), {
-        id: `${STUDENT_A_FRESH_UID}_JOIN-A-101`,
-        studentId: STUDENT_A_FRESH_UID,
-        studentName: 'Fresh Student A',
-        hostelCode: 'JOIN-A-101',
-        blockId: 'BLOCK-A',
-        status: 'pending',
-      })
-    );
+    const id = STUDENT_A_FRESH_UID + '_JOIN-A-101';
+    const request = doc(dbFresh, 'join_requests', id);
+    const data = {
+      id, studentId: STUDENT_A_FRESH_UID, studentName: 'Fresh Student A',
+      studentEmail: STUDENT_A_FRESH_EMAIL, hostelCode: 'JOIN-A-101', blockId: 'BLOCK-A', status: 'pending',
+    };
+    const join = (fields = {}) => writeBatch(dbFresh)
+      .set(request, { ...data, ...fields })
+      .update(doc(dbFresh, 'users', STUDENT_A_FRESH_UID), {
+        approvalStatus: 'pending', hostelCode: data.hostelCode, blockId: data.blockId,
+        hostelName: 'Block A', joinRequestedAt: new Date().toISOString(), rejectedReason: '',
+      }).commit();
+    await assertFails(setDoc(request, data));
+    await assertFails(join({ studentEmail: STUDENT_A_APPROVED_EMAIL }));
+    await assertFails(join({ studentName: 'x'.repeat(129) }));
+    await assertFails(join({ role: 'warden' }));
+    await assertSucceeds(join());
 
     // Wrong doc ID
     await assertFails(
@@ -828,7 +850,29 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     );
   });
 
-  it('13. Brand-new verified Google user with active setup code can atomically create their own block & Chief Warden account', async () => {
+  it('keeps the master key private and rejects new registrations until configured', async () => {
+    const uid = 'new-chief';
+    const email = 'new-chief@example.test';
+    const db = studentCtx(uid, email).firestore();
+    const key = doc(db, 'system_config', 'wardenMaster');
+    await assertFails(getDoc(key));
+    await assertFails(getDoc(doc(chiefACtx().firestore(), 'system_config', 'wardenMaster')));
+    await assertFails(setDoc(key, { masterKey }));
+    await testEnv.withSecurityRulesDisabled(ctx => deleteDoc(doc(ctx.firestore(), 'system_config', 'wardenMaster')));
+    const register = () => writeBatch(db)
+      .set(doc(db, 'blocks', 'NEW-BLOCK'), {
+        blockId: 'NEW-BLOCK', name: 'New', createdByUid: uid, createdByEmail: email, createdAt: 'now',
+      })
+      .set(doc(db, 'email_roles', email), {
+        role: 'warden', level: 'chief', blockId: 'NEW-BLOCK', hostelCode: 'NEW',
+        masterProof: proofFor(uid), lockedAt: 'now',
+      }).commit();
+    await assertFails(register());
+    await testEnv.withSecurityRulesDisabled(ctx => setDoc(doc(ctx.firestore(), 'system_config', 'wardenMaster'), { masterKey }));
+    await assertSucceeds(register());
+  });
+
+  it('13. Brand-new verified Google user with the shared master code can atomically create their own block & Chief Warden account', async () => {
     const newUid = 'new-warden-uid';
     const newEmail = 'newwarden@hostel.edu';
     const dbNew = testEnv
@@ -844,7 +888,6 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       name: 'North Wing Block',
       createdByUid: newUid,
       createdByEmail: newEmail,
-      setupCode: 'VALID-SETUP-2026',
       createdAt: '2026-02-01T00:00:00.000Z',
     });
     batch.set(doc(dbNew, 'email_roles', newEmail), {
@@ -852,7 +895,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       level: 'chief',
       blockId: 'BLK-NORTH01',
       hostelCode: 'NORTH-901',
-      setupCode: 'VALID-SETUP-2026',
+      masterProof: proofFor(newUid),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     batch.set(doc(dbNew, 'hostels', 'NORTH-901'), {
@@ -900,7 +943,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     await assertFails(getDoc(doc(dbNew, 'blocks', 'BLOCK-A')));
   });
 
-  it('14. /block_setup_codes is never client-readable, and missing, wrong, or inactive setup codes fail onboarding', async () => {
+  it('14. /block_setup_codes is never client-readable, and empty, wrong or copied proofs fail onboarding', async () => {
     const newUid = 'new-warden-badcode';
     const newEmail = 'badcode@hostel.edu';
     const dbNew = testEnv
@@ -911,16 +954,15 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       .firestore();
 
     // Cannot read setup code doc directly
-    await assertFails(getDoc(doc(dbNew, 'block_setup_codes', 'VALID-SETUP-2026')));
+    await assertFails(getDoc(doc(dbNew, 'block_setup_codes', 'private')));
 
-    const tryOnboardWithCode = async (setupCode: string, blockId: string, joinCode: string) => {
+    const tryOnboardWithCode = async (setupCode: string | Bytes, blockId: string, joinCode: string) => {
       const batch = writeBatch(dbNew);
       batch.set(doc(dbNew, 'blocks', blockId), {
         blockId,
         name: 'Rogue Block',
         createdByUid: newUid,
         createdByEmail: newEmail,
-        setupCode,
         createdAt: '2026-02-01T00:00:00.000Z',
       });
       batch.set(doc(dbNew, 'email_roles', newEmail), {
@@ -928,7 +970,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
         level: 'chief',
         blockId,
         hostelCode: joinCode,
-        setupCode,
+        masterProof: setupCode,
         lockedAt: '2026-02-01T00:00:00.000Z',
       });
       batch.set(doc(dbNew, 'hostels', joinCode), {
@@ -951,8 +993,9 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     // Wrong code -> fail
     await assertFails(tryOnboardWithCode('WRONG-CODE-999', 'BLK-BAD1', 'BAD-JOIN-1'));
 
-    // Inactive/revoked code -> fail
-    await assertFails(tryOnboardWithCode('INACTIVE-SETUP', 'BLK-BAD2', 'BAD-JOIN-2'));
+    await assertFails(tryOnboardWithCode(proofFor('another-user'), 'BLK-OTHER', 'OTHER'));
+    await assertFails(tryOnboardWithCode('', 'BLK-EMPTY', 'EMPTY'));
+    await assertFails(tryOnboardWithCode('0'.repeat(64), 'BLK-WRONG', 'WRONG'));
 
     // Cannot write email_roles directly without creating /blocks doc
     await assertFails(
@@ -961,7 +1004,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
         level: 'chief',
         blockId: 'BLK-NOBLOCK',
         hostelCode: 'NO-BLOCK-1',
-        setupCode: 'VALID-SETUP-2026',
+        masterProof: proofFor(newUid),
         lockedAt: '2026-02-01T00:00:00.000Z',
       })
     );
@@ -984,7 +1027,6 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       name: 'Hijacked Block A',
       createdByUid: newUid,
       createdByEmail: newEmail,
-      setupCode: 'VALID-SETUP-2026',
       createdAt: '2026-02-01T00:00:00.000Z',
     });
     hijackBlockBatch.set(doc(dbAttacker, 'email_roles', newEmail), {
@@ -992,7 +1034,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       level: 'chief',
       blockId: 'BLOCK-A',
       hostelCode: 'HIJACK-A',
-      setupCode: 'VALID-SETUP-2026',
+      masterProof: proofFor(newUid),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     hijackBlockBatch.set(doc(dbAttacker, 'hostels', 'HIJACK-A'), {
@@ -1018,7 +1060,6 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       name: 'Rogue Join Block',
       createdByUid: newUid,
       createdByEmail: newEmail,
-      setupCode: 'VALID-SETUP-2026',
       createdAt: '2026-02-01T00:00:00.000Z',
     });
     hijackJoinBatch.set(doc(dbAttacker, 'email_roles', newEmail), {
@@ -1026,7 +1067,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       level: 'chief',
       blockId: 'BLK-ROGUE-JOIN',
       hostelCode: 'JOIN-A-101',
-      setupCode: 'VALID-SETUP-2026',
+      masterProof: proofFor(newUid),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     hijackJoinBatch.set(doc(dbAttacker, 'hostels', 'JOIN-A-101'), {
@@ -1053,7 +1094,6 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       name: 'Student Fake Block',
       createdByUid: STUDENT_A_APPROVED_UID,
       createdByEmail: STUDENT_A_APPROVED_EMAIL,
-      setupCode: 'VALID-SETUP-2026',
       createdAt: '2026-02-01T00:00:00.000Z',
     });
     studentUpgradeBatch.set(doc(dbStudent, 'email_roles', STUDENT_A_APPROVED_EMAIL), {
@@ -1061,13 +1101,13 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       level: 'chief',
       blockId: 'BLK-STUDENT-ESC',
       hostelCode: 'STU-FAKE-1',
-      setupCode: 'VALID-SETUP-2026',
+      masterProof: proofFor(STUDENT_A_APPROVED_UID),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     await assertFails(studentUpgradeBatch.commit());
   });
 
-  it('16. Brand-new verified Google user succeeds with built-in Master Code without any /block_setup_codes doc', async () => {
+  it('16. The shared master code provisions a chief without an invitation', async () => {
     const newUid = 'master-code-warden-uid';
     const newEmail = 'masterwarden@hostel.edu';
     const dbNew = testEnv
@@ -1083,7 +1123,6 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       name: 'East Wing Block',
       createdByUid: newUid,
       createdByEmail: newEmail,
-      setupCode: 'WARDEN-SECURE-2026',
       createdAt: '2026-02-01T00:00:00.000Z',
     });
     batch.set(doc(dbNew, 'email_roles', newEmail), {
@@ -1091,7 +1130,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       level: 'chief',
       blockId: 'BLK-MASTER01',
       hostelCode: 'EAST-401',
-      setupCode: 'WARDEN-SECURE-2026',
+      masterProof: proofFor(newUid),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     batch.set(doc(dbNew, 'hostels', 'EAST-401'), {
@@ -1124,7 +1163,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     await assertFails(getDoc(doc(dbNew, 'complaints', 'CMP-A1')));
   });
 
-  it('17. Existing /users warden missing /email_roles links strictly with Master Code; wrong code, cross-block hijack, and student escalation fail', async () => {
+  it('17. Existing /users warden missing /email_roles links with the master code; wrong code, cross-block hijack, and student escalation fail', async () => {
     const legacyWithBlockUid = 'legacy-warden-with-block';
     const legacyWithBlockEmail = 'legacy.block@hostel.edu';
     const legacyNoBlockUid = 'legacy-warden-no-block';
@@ -1158,14 +1197,14 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       })
       .firestore();
 
-    // Wrong Master Code -> fail
+    // Wrong master code -> fail
     const wrongCodeBatch = writeBatch(dbLegacyWithBlock);
     wrongCodeBatch.set(doc(dbLegacyWithBlock, 'email_roles', legacyWithBlockEmail), {
       role: 'warden',
       level: 'chief',
       blockId: 'BLOCK-A',
       hostelCode: 'JOIN-A-101',
-      setupCode: 'WRONG-MASTER-CODE',
+      masterProof: '0'.repeat(64),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     await assertFails(wrongCodeBatch.commit());
@@ -1177,19 +1216,19 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       level: 'chief',
       blockId: 'BLOCK-B',
       hostelCode: 'JOIN-B-202',
-      setupCode: 'WARDEN-SECURE-2026',
+      masterProof: proofFor(legacyWithBlockUid),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     await assertFails(hijackOtherBlockBatch.commit());
 
-    // Valid Case 2a: links strictly to own BLOCK-A with built-in Master Code -> succeed
+    // Valid Case 2a: links strictly to own BLOCK-A with the shared master code -> succeed
     const validLinkBatch = writeBatch(dbLegacyWithBlock);
     validLinkBatch.set(doc(dbLegacyWithBlock, 'email_roles', legacyWithBlockEmail), {
       role: 'warden',
       level: 'chief',
       blockId: 'BLOCK-A',
       hostelCode: 'JOIN-A-101',
-      setupCode: 'WARDEN-SECURE-2026',
+      masterProof: proofFor(legacyWithBlockUid),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     validLinkBatch.update(doc(dbLegacyWithBlock, 'users', legacyWithBlockUid), {
@@ -1203,7 +1242,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     });
     await assertSucceeds(validLinkBatch.commit());
 
-    // Valid Case 2b: legacy warden without blockId claims a brand-new block with built-in Master Code -> succeed
+    // Valid Case 2b: legacy warden without blockId claims a brand-new block with the shared master code -> succeed
     const dbLegacyNoBlock = testEnv
       .authenticatedContext(legacyNoBlockUid, {
         email: legacyNoBlockEmail,
@@ -1217,7 +1256,6 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       name: 'West Wing Block',
       createdByUid: legacyNoBlockUid,
       createdByEmail: legacyNoBlockEmail,
-      setupCode: 'WARDEN-SECURE-2026',
       createdAt: '2026-02-01T00:00:00.000Z',
     });
     validNoBlockBatch.set(doc(dbLegacyNoBlock, 'email_roles', legacyNoBlockEmail), {
@@ -1225,7 +1263,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       level: 'chief',
       blockId: 'BLK-LEGACY99',
       hostelCode: 'WEST-999',
-      setupCode: 'WARDEN-SECURE-2026',
+      masterProof: proofFor(legacyNoBlockUid),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     validNoBlockBatch.set(doc(dbLegacyNoBlock, 'hostels', 'WEST-999'), {
@@ -1251,7 +1289,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     });
     await assertSucceeds(validNoBlockBatch.commit());
 
-    // Valid 2-step Case 2b with lowercase Master Code: Step 1 (blocks + email_roles), Step 2 (hostels + users blockId init)
+    // Valid 2-step Case 2b with the shared master code: Step 1 (blocks + email_roles), Step 2 (hostels + users blockId init)
     const legacyTwoStepUid = 'legacy-warden-twostep';
     const legacyTwoStepEmail = 'legacy.twostep@hostel.edu';
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
@@ -1278,7 +1316,6 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       name: 'Block A (Boys Hostel)',
       createdByUid: legacyTwoStepUid,
       createdByEmail: legacyTwoStepEmail,
-      setupCode: 'warden-secure-2026',
       createdAt: '2026-02-01T00:00:00.000Z',
     });
     step1Batch.set(doc(dbTwoStep, 'email_roles', legacyTwoStepEmail), {
@@ -1286,7 +1323,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       level: 'chief',
       blockId: 'BLK-TWOSTEP1',
       hostelCode: 'BLOCK-GM66762',
-      setupCode: 'warden-secure-2026',
+      masterProof: proofFor(legacyTwoStepUid),
       lockedAt: '2026-02-01T00:00:00.000Z',
     });
     await assertSucceeds(step1Batch.commit());
@@ -1322,7 +1359,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       })
     );
 
-    // Student with built-in Master Code still cannot link/escalate to warden -> fail
+    // Student with the shared master code still cannot link/escalate to warden -> fail
     const dbStudent = studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL).firestore();
     await assertFails(
       setDoc(doc(dbStudent, 'email_roles', STUDENT_A_APPROVED_EMAIL), {
@@ -1330,7 +1367,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
         level: 'chief',
         blockId: 'BLOCK-A',
         hostelCode: 'JOIN-A-101',
-        setupCode: 'WARDEN-SECURE-2026',
+        masterProof: proofFor(STUDENT_A_APPROVED_UID),
         lockedAt: '2026-02-01T00:00:00.000Z',
       })
     );
@@ -1359,7 +1396,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
 
     // Matches /hostels/JOIN-A-101.blockId ('BLOCK-A') -> succeed
     await assertSucceeds(
-      setDoc(doc(dbLegacyStu, 'complaints', 'CMP-LEG-OK'), {
+      submitTicket(dbLegacyStu, legacyStuUid, 'CMP-LEG-OK', {
         id: 'CMP-LEG-OK',
         student: 'Legacy Approved Student',
         studentId: legacyStuUid,
@@ -1378,7 +1415,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
 
     // Trying to submit to BLOCK-B -> fail
     await assertFails(
-      setDoc(doc(dbLegacyStu, 'complaints', 'CMP-LEG-BAD'), {
+      submitTicket(dbLegacyStu, legacyStuUid, 'CMP-LEG-BAD', {
         id: 'CMP-LEG-BAD',
         student: 'Legacy Approved Student',
         studentId: legacyStuUid,
@@ -1394,5 +1431,64 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
         createdAt: serverTimestamp(),
       })
     );
+  });
+
+  it('enforces ownership, block scope and atomic photo creation/deletion', async () => {
+    const db = studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL).firestore();
+    const chief = chiefACtx().firestore();
+    const id = 'CMP-PHOTO-1';
+    const ticket = {
+      id, studentId: STUDENT_A_APPROVED_UID, student: 'Student', room: '101',
+      title: 'Pipe', desc: 'Leak', date: 'Today', category: 'Plumbing',
+      priority: 'High', status: 'New', blockId: 'BLOCK-A', createdAt: serverTimestamp(),
+      photoUrl: 'firestore://complaint_photos/' + id,
+    };
+    const photo = { id, studentId: ticket.studentId, blockId: ticket.blockId, createdAt: serverTimestamp(),
+      contentType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==' };
+    const t = doc(db, 'complaints', id);
+    const p = doc(db, 'complaint_photos', id);
+    await assertFails(setDoc(t, { ...ticket, photoUrl: 'https://example.org/photo' }));
+    await assertFails(setDoc(t, ticket));
+    await assertFails(setDoc(p, photo));
+    const commit = (data = photo) => writeBatch(db)
+      .set(doc(db, 'complaint_limits', ticket.studentId), {ticketId: id, submittedAt: serverTimestamp()})
+      .set(t, ticket).set(p, data).commit();
+    await assertFails(commit({ ...photo, dataUrl: 'data:image/svg+xml;base64,AA==' }));
+    await assertFails(commit({ ...photo, blockId: 'BLOCK-B' }));
+    await assertSucceeds(commit());
+    const { photoUrl, ...next } = { ...ticket, id: 'CMP-NEXT' };
+    await assertFails(submitTicket(db, ticket.studentId, next.id, next));
+    await assertFails(deleteDoc(doc(db, 'complaint_limits', ticket.studentId)));
+    await testEnv.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), 'complaint_limits', ticket.studentId), {
+      submittedAt: new Date(Date.now() - 11000),
+    }));
+    await assertFails(setDoc(doc(db, 'complaints', next.id), next));
+    await assertSucceeds(submitTicket(db, ticket.studentId, next.id, next));
+    await assertSucceeds(getDoc(p));
+    await assertSucceeds(getDoc(doc(staffACtx().firestore(), 'complaint_photos', id)));
+    for (const caller of [chiefBCtx(), inactiveStaffCtx(), studentCtx(STUDENT_A_PENDING_UID, STUDENT_A_PENDING_EMAIL), testEnv.unauthenticatedContext()]) {
+      await assertFails(getDoc(doc(caller.firestore(), 'complaint_photos', id)));
+    }
+    const ticketRef = doc(chief, 'complaints', id);
+    const photoRef = doc(chief, 'complaint_photos', id);
+    await assertFails(updateDoc(ticketRef, { desc: 'x'.repeat(2001) }));
+    await assertFails(updateDoc(ticketRef, { title: {bad: true} }));
+    await assertFails(deleteDoc(ticketRef));
+    await assertFails(deleteDoc(photoRef));
+    await assertSucceeds(writeBatch(chief).delete(ticketRef).delete(photoRef).commit());
+  });
+
+  it('rejects unverified registration, forged profile fields and oversized names', async () => {
+    const uid = 'new-student';
+    const email = 'new-student@hostel.edu';
+    const data = { uid, studentId: uid, name: 'New student', email, role: 'student' };
+    const db = studentCtx(uid, email).firestore();
+    const profile = doc(db, 'users', uid);
+    const unverified = testEnv.authenticatedContext(uid, { email, email_verified: false }).firestore();
+    await assertFails(setDoc(doc(unverified, 'users', uid), data));
+    await assertFails(setDoc(profile, { ...data, approvedBy: 'self' }));
+    await assertSucceeds(setDoc(profile, data));
+    await assertFails(updateDoc(profile, { name: 'a'.repeat(129) }));
+    await assertFails(updateDoc(profile, { id: 'another-account' }));
   });
 });

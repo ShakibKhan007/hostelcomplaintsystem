@@ -1,3 +1,4 @@
+import { clearLegacyData, safeJoinCode } from './security';
 import React, { useState, useEffect } from 'react';
 import {
   Complaint,
@@ -101,15 +102,8 @@ export default function App() {
     useState<PendingWardenVerification | null>(null);
 
   // Complaints state (kept in real-time sync with Firebase Firestore)
-  const [complaints, setComplaints] = useState<Complaint[]>(() => {
-    try {
-      // Purge any legacy shared mock cache so users start with a clean slate
-      localStorage.removeItem('hostel_complaints');
-      return [];
-    } catch {
-      return [];
-    }
-  });
+  const [complaints, setComplaints] = useState<Complaint[]>([]);
+  useEffect(clearLegacyData, []);
 
   // Device simulation mode ('auto', 'mobile', 'tablet', 'desktop')
   const [deviceMode, setDeviceMode] = useState<DeviceMode>('auto');
@@ -155,7 +149,7 @@ export default function App() {
               intendedRole = storedRole;
             }
             const urlCode = new URLSearchParams(window.location.search).get('joinCode');
-            inviteCode = (urlCode || localStorage.getItem('pending_join_code') || '').trim().toUpperCase() || null;
+            inviteCode = safeJoinCode(urlCode || sessionStorage.getItem('pending_join_code'));
           } catch {}
 
           const resolution = await resolveAuthenticatedProfile(firebaseUser, {
@@ -163,6 +157,7 @@ export default function App() {
             inviteCode,
           });
 
+          if (auth.currentUser?.uid !== firebaseUser.uid) return;
           if (resolution.status === 'needs_block_setup') {
             setPendingWardenVerification(null);
             setPendingWardenSetup(resolution.pendingWarden);
@@ -197,7 +192,6 @@ export default function App() {
           setCurrentUser(profile);
           try {
             sessionStorage.removeItem('pending_portal_role');
-            localStorage.setItem('hostel_user', JSON.stringify(profile));
           } catch {}
 
           if (resolution.status === 'redirect') {
@@ -220,6 +214,8 @@ export default function App() {
       } else {
         setPendingWardenSetup(null);
         setPendingWardenVerification(null);
+        setSelectedComplaint(null);
+        setComplaints([]);
         setCurrentUser(null);
       }
       setIsAuthLoading(false);
@@ -242,11 +238,8 @@ export default function App() {
             data.approvalStatus &&
             data.approvalStatus !== (currentUser as StudentUser).approvalStatus
           ) {
-            const updated = { ...currentUser, ...data } as StudentUser;
+            const updated = { ...currentUser, ...data, id: currentUser.id, role: 'student' } as StudentUser;
             setCurrentUser(updated);
-            try {
-              localStorage.setItem('hostel_user', JSON.stringify(updated));
-            } catch {}
 
             if (data.approvalStatus === 'approved') {
               setCurrentPage('submit');
@@ -343,23 +336,14 @@ export default function App() {
         }
       },
       (err) => {
-        console.warn('Firestore subscription status:', err.message);
+        setComplaints([]);
+        setSelectedComplaint(null);
+        if (err.message.includes('permission-denied')) void signOut(auth);
       }
     );
 
     return () => unsubscribe();
   }, [currentUser, isAuthLoading]);
-
-  // Sync complaints to user-specific localStorage cache
-  useEffect(() => {
-    if (currentUser) {
-      try {
-        localStorage.setItem(`hostel_complaints_${currentUser.id}`, JSON.stringify(complaints));
-      } catch {
-        // Safe fallback
-      }
-    }
-  }, [complaints, currentUser]);
 
   // Auth Handlers
   const handleLoginSuccess = (user: AuthUser, redirectNotice?: string) => {
@@ -368,7 +352,6 @@ export default function App() {
     setCurrentUser(user);
     try {
       sessionStorage.removeItem('pending_portal_role');
-      localStorage.setItem('hostel_user', JSON.stringify(user));
     } catch {}
     if (!user.profileCompleted || (user.role === 'student' && user.room === 'Unassigned')) {
       setCurrentPage('profileSetup');
@@ -390,22 +373,28 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await signOut(auth);
-    } catch (err) {
-      console.warn('Sign out error:', err);
+    } catch {
+      // Clear the view even when the browser cannot persist a sign-out.
+      setSelectedComplaint(null);
+      setComplaints([]);
+      setCurrentUser(null);
+      showToast('Sign-out failed. Clear site data on this device before leaving.');
+      return;
     }
     try {
       sessionStorage.removeItem('pending_portal_role');
-      localStorage.removeItem('hostel_user');
-      localStorage.removeItem('hostel_last_activity');
+      sessionStorage.removeItem('pending_join_code');
     } catch {}
     setPendingWardenSetup(null);
     setPendingWardenVerification(null);
     setCurrentUser(null);
+    setSelectedComplaint(null);
+    setComplaints([]);
     showToast('Signed out successfully.');
   };
 
   // Complaint CRUD Operations with Ownership & Security Checks
-  const handleAddComplaint = async (newComplaint: Complaint) => {
+  const handleAddComplaint = async (newComplaint: Complaint, photoData?: string) => {
     const studentUid = auth.currentUser?.uid || currentUser?.id;
     if (!studentUid) {
       const msg = 'Authentication error: You must be signed in to log a complaint.';
@@ -434,13 +423,13 @@ export default function App() {
     };
 
     try {
-      await createComplaintInDb(securedComplaint);
+      await createComplaintInDb(securedComplaint, photoData);
       setComplaints((prev) => [securedComplaint, ...prev.filter((c) => c.id !== securedComplaint.id)]);
       showToast(`Ticket ${securedComplaint.id} saved to Cloud Database!`);
     } catch (err: any) {
       console.error('Failed to submit complaint:', err);
       if (err.message?.includes('permission-denied') || err.message?.includes('PERMISSION_DENIED')) {
-        showToast('Permission denied: You can only file complaints under your own resident account.');
+        showToast('Check your approval and wait 10 seconds between tickets.');
       } else {
         showToast('Failed to record complaint in database.');
       }
@@ -489,18 +478,15 @@ export default function App() {
       return;
     }
 
-    const toDelete = [...complaints];
-    setComplaints([]);
-    localStorage.setItem('hostel_complaints', JSON.stringify([]));
-
-    for (const item of toDelete) {
+    const failed: Complaint[] = [];
+    for (const item of complaints) {
       try {
         await deleteComplaintInDb(item.id);
-      } catch (err) {
-        console.warn('Error deleting ticket:', err);
+      } catch {
+        failed.push(item);
       }
     }
-    showToast('All complaints cleared from Cloud Database.');
+    showToast(failed.length ? `${failed.length} complaints could not be deleted. Please retry.` : 'All complaints cleared.');
   };
 
   // Loading state while verifying authentication session
@@ -703,9 +689,9 @@ export default function App() {
                 setCurrentPage(page);
                 try {
                   if (page === 'tv') {
-                    window.history.replaceState({}, '', '/tv');
+                    window.history.replaceState({}, '', './#tv');
                   } else if (isTvRouteRequested()) {
-                    window.history.replaceState({}, '', '/');
+                    window.history.replaceState({}, '', './');
                   }
                 } catch {}
               }}
@@ -863,10 +849,10 @@ export default function App() {
                       onExit={() => {
                         try {
                           if (isTvRouteRequested()) {
-                            window.history.replaceState({}, '', '/');
+                            window.history.replaceState({}, '', './');
                           }
                         } catch {}
-                        setCurrentPage('dashboard');
+                        void handleLogout();
                       }}
                     />
                   )}
@@ -876,7 +862,7 @@ export default function App() {
                       currentUser={currentUser}
                       onProfileComplete={(updatedUser) => {
                         try {
-                          localStorage.removeItem('pending_join_code');
+                          sessionStorage.removeItem('pending_join_code');
                         } catch {}
                         setCurrentUser(updatedUser);
                         if (updatedUser.role === 'student') {

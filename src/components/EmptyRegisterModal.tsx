@@ -91,7 +91,7 @@ export const EmptyRegisterModal: React.FC<EmptyRegisterModalProps> = ({
           return;
         }
 
-        const credential = EmailAuthProvider.credential(user.email, password.trim());
+        const credential = EmailAuthProvider.credential(user.email, password);
         await reauthenticateWithCredential(user, credential);
       }
 

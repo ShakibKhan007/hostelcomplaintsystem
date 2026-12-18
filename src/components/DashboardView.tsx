@@ -1,3 +1,4 @@
+import { csvCell } from '../security';
 import React, { useState } from 'react';
 import { Complaint, formatComplaintDate, AuthUser } from '../types';
 import { PriorityBadge, StatusBadge } from './Badges';
@@ -160,27 +161,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     if (complaints.length === 0) return;
     const headers = ['ID', 'Student', 'Room', 'Category', 'Priority', 'Status', 'Title', 'Date', 'Assigned To'];
 
-    const sanitizeCell = (val: string | undefined | null) => {
-      let stringVal = String(val ?? '').replace(/"/g, '""').replace(/\n/g, ' ');
-      // Neutralize CSV formula injection triggers: =, +, -, @, \t, \r (V-15)
-      if (/^[=+\-@\t\r]/.test(stringVal)) {
-        stringVal = `'${stringVal}`;
-      }
-      return `"${stringVal}"`;
-    };
-
     const rows = complaints.map((c) => [
-      sanitizeCell(c.id),
-      sanitizeCell(c.student),
-      sanitizeCell(c.room),
-      sanitizeCell(c.category),
-      sanitizeCell(c.priority),
-      sanitizeCell(c.status),
-      sanitizeCell(c.title),
-      sanitizeCell(c.date),
-      sanitizeCell(c.assignedTo || 'Unassigned'),
+      csvCell(c.id),
+      csvCell(c.student),
+      csvCell(c.room),
+      csvCell(c.category),
+      csvCell(c.priority),
+      csvCell(c.status),
+      csvCell(c.title),
+      csvCell(c.date),
+      csvCell(c.assignedTo || 'Unassigned'),
     ]);
-    const csvContent = '\ufeff' + [headers.map(sanitizeCell).join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const csvContent = '\ufeff' + [headers.map(csvCell).join(','), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');

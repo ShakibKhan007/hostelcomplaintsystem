@@ -2,23 +2,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
-const uploadBytesMock = vi.fn();
-const getDownloadURLMock = vi.fn();
-const refMock = vi.fn((_storage: unknown, path: string) => ({ fullPath: path }));
 const getDocMock = vi.fn();
 const setDocMock = vi.fn();
 const docMock = vi.fn((_db: unknown, col: string, id: string) => ({ col, id }));
 const serverTimestampMock = vi.fn(() => 'SERVER_TIMESTAMP');
 
-vi.mock('firebase/storage', () => ({
-  ref: (...args: unknown[]) => refMock(...(args as [unknown, string])),
-  uploadBytes: (...args: unknown[]) => uploadBytesMock(...args),
-  getDownloadURL: (...args: unknown[]) => getDownloadURLMock(...args),
-}));
-
 vi.mock('firebase/firestore', () => ({
   doc: (...args: unknown[]) => docMock(...(args as [unknown, string, string])),
-  getDoc: (...args: unknown[]) => getDocMock(...args),
+  getDocFromServer: (...args: unknown[]) => getDocMock(...args),
   setDoc: (...args: unknown[]) => setDocMock(...args),
   serverTimestamp: () => serverTimestampMock(),
   collection: vi.fn(),
@@ -55,13 +46,12 @@ import {
   MAX_COMPLAINT_PHOTO_SIZE_MB,
   UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR,
   FIRESTORE_PHOTO_URI_PREFIX,
-  isStorageBucketUnavailableError,
+  matchesPhotoSignature,
   resolveComplaintPhotoUrl,
-  uploadComplaintPhoto,
+  compressImageFileToDataUrl,
   validateComplaintPhoto,
 } from '../src/services/storageService';
-import fs from 'fs';
-import path from 'path';
+const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
 import {
   SubmitComplaintView,
   submitComplaintWithOptionalPhoto,
@@ -95,14 +85,7 @@ const baseComplaint: Omit<Complaint, 'photoUrl'> = {
 
 describe('Complaint photo validation and upload service (20 MB inclusive limit)', () => {
   beforeEach(() => {
-    uploadBytesMock.mockReset();
-    getDownloadURLMock.mockReset();
-    refMock.mockClear();
-
-    uploadBytesMock.mockImplementation(async (fileRef: { fullPath: string }) => ({
-      ref: fileRef,
-    }));
-    getDownloadURLMock.mockResolvedValue('https://storage.example.test/photo.jpg');
+    getDocMock.mockReset();
   });
 
   it('uses exactly 20 * 1024 * 1024 bytes (20,971,520 bytes) as the shared size limit', () => {
@@ -119,10 +102,6 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
       expect(result).toEqual({ valid: true, contentType: mime });
     }
 
-    const url = await uploadComplaintPhoto('CMP-6001', makeFakeFile(sixMb, 'image/jpeg', 'pipe.jpg'));
-    expect(url).toBe('https://storage.example.test/photo.jpg');
-    expect(uploadBytesMock).toHaveBeenCalledTimes(1);
-    expect(uploadBytesMock.mock.calls[0][2]).toEqual({ contentType: 'image/jpeg' });
   });
 
   it('accepts a valid photo at exactly 20,971,520 bytes and rejects one byte over before upload', async () => {
@@ -132,22 +111,15 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
       contentType: 'image/png',
     });
 
-    const url = await uploadComplaintPhoto('CMP-2000', exactLimitFile);
-    expect(url).toBe('https://storage.example.test/photo.jpg');
-    expect(uploadBytesMock).toHaveBeenCalledTimes(1);
-
-    uploadBytesMock.mockClear();
-
     const oneByteOverFile = makeFakeFile(20_971_521, 'image/png', 'too-large.png');
     expect(validateComplaintPhoto(oneByteOverFile)).toEqual({
       valid: false,
       error: 'Maximum photo size is 20 MB.',
     });
 
-    await expect(uploadComplaintPhoto('CMP-2001', oneByteOverFile)).rejects.toThrow(
+    await expect(compressImageFileToDataUrl(oneByteOverFile)).rejects.toThrow(
       'Maximum photo size is 20 MB.'
     );
-    expect(uploadBytesMock).not.toHaveBeenCalled();
   });
 
   it('rejects unsupported file types before upload', async () => {
@@ -164,12 +136,11 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
         valid: false,
         error: UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR,
       });
-      await expect(uploadComplaintPhoto('CMP-BAD', file)).rejects.toThrow(
+      await expect(compressImageFileToDataUrl(file)).rejects.toThrow(
         UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR
       );
     }
 
-    expect(uploadBytesMock).not.toHaveBeenCalled();
   });
 
   it('allows submitting a complaint with no photo attached', async () => {
@@ -179,7 +150,7 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     const result = await submitComplaintWithOptionalPhoto({
       complaint: baseComplaint,
       selectedPhotoFile: null,
-      uploadPhoto: uploadPhotoMock,
+      preparePhoto: uploadPhotoMock,
       onSubmit: onSubmitMock,
     });
 
@@ -201,7 +172,7 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
       submitComplaintWithOptionalPhoto({
         complaint: baseComplaint,
         selectedPhotoFile: validPhoto,
-        uploadPhoto: failingUpload,
+        preparePhoto: failingUpload,
         onSubmit: onSubmitMock,
       })
     ).rejects.toThrow(/Photo upload failed:.*please retry or remove the photo/i);
@@ -210,14 +181,14 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     expect(onSubmitMock).not.toHaveBeenCalled();
 
     // Retry succeeds with the same complaint details & photo
-    const retryUpload = vi.fn().mockResolvedValue('https://storage.example.test/retried.webp');
+    const retryUpload = vi.fn().mockResolvedValue(jpeg);
     const retried = await submitComplaintWithOptionalPhoto({
       complaint: baseComplaint,
       selectedPhotoFile: validPhoto,
-      uploadPhoto: retryUpload,
+      preparePhoto: retryUpload,
       onSubmit: onSubmitMock,
     });
-    expect(retried.photoUrl).toBe('https://storage.example.test/retried.webp');
+    expect(retried.photoUrl).toBe(FIRESTORE_PHOTO_URI_PREFIX + baseComplaint.id);
     expect(onSubmitMock).toHaveBeenCalledTimes(1);
 
     // Or student removes the photo and submits without it
@@ -225,7 +196,7 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     const withoutPhoto = await submitComplaintWithOptionalPhoto({
       complaint: baseComplaint,
       selectedPhotoFile: null,
-      uploadPhoto: failingUpload,
+      preparePhoto: failingUpload,
       onSubmit: onSubmitMock,
     });
     expect(withoutPhoto.photoUrl).toBeUndefined();
@@ -258,56 +229,26 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     expect(html).not.toContain('accept="image/*"');
   });
 
-  it('keeps storage.rules inclusive at 20 MB without widening auth, path, or MIME constraints and references it in firebase.json', () => {
-    const rules = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
-    const firebaseJson = JSON.parse(
-      fs.readFileSync(path.resolve(process.cwd(), 'firebase.json'), 'utf8')
-    );
-
-    const inclusiveMatches = rules.match(/request\.resource\.size <= 20 \* 1024 \* 1024/g) || [];
-    expect(inclusiveMatches).toHaveLength(2);
-    expect(rules).not.toContain('5 * 1024 * 1024');
-    expect(rules).toContain("['image/jpeg', 'image/jpg', 'image/png', 'image/webp']");
-    expect(rules).toContain('request.auth != null');
-    expect(rules).toContain('request.auth.uid == studentId');
-    expect(firebaseJson.storage?.rules).toBe('storage.rules');
+  it('rejects forged image headers and unsupported image sources', async () => {
+    expect(await matchesPhotoSignature(new File(['plain text'], 'test.png', { type: 'image/png' }))).toBe(false);
+    expect(await matchesPhotoSignature(new File([new Uint8Array([255,216,255,224])], 'test.jpg', { type: 'image/jpeg' }))).toBe(true);
+    for (const value of ['data:image/svg+xml;base64,AA==', 'javascript:void(0)', 'blob:tmp',
+        'https://example.org/test.jpg', 'firestore://complaint_photos/a/b',
+        'https://firebasestorage.googleapis.com/v0/b/other/o/complaint-photos%2Fa%2Fb.jpg?alt=media&token=test']) {
+      expect(await resolveComplaintPhotoUrl(value)).toBeNull();
+    }
+    expect(getDocMock).not.toHaveBeenCalled();
+    await expect(submitComplaintWithOptionalPhoto({
+      complaint: baseComplaint, selectedPhotoFile: makeFakeFile(12,'image/jpeg'),
+      preparePhoto: async () => 'https://example.org/test.jpg', onSubmit: vi.fn(),
+    })).rejects.toThrow(/Photo upload failed/);
   });
 
-  it('preserves long complete Firebase Storage download URLs (>1000 chars) without .slice(0, 1000) truncation and rejects temporary blob URLs', async () => {
-    const longToken = 't'.repeat(950);
-    const completeDownloadUrl = `https://firebasestorage.googleapis.com/v0/b/nth-baton-wghtt.firebasestorage.app/o/complaint-photos%2FCMP-9001%2F1733730000_phone_camera_photo.jpg?alt=media&token=${longToken}`;
-    expect(completeDownloadUrl.length).toBeGreaterThan(1000);
-
-    const onSubmitMock = vi.fn().mockResolvedValue(undefined);
-    const uploadPhotoMock = vi.fn().mockResolvedValue(completeDownloadUrl);
-
-    const saved = await submitComplaintWithOptionalPhoto({
-      complaint: baseComplaint,
-      selectedPhotoFile: makeFakeFile(2048, 'image/jpeg', 'phone_camera_photo.jpg'),
-      uploadPhoto: uploadPhotoMock,
-      onSubmit: onSubmitMock,
-    });
-
-    expect(saved.photoUrl).toBe(completeDownloadUrl);
-    expect(saved.photoUrl?.endsWith(longToken)).toBe(true);
-
-    // Rejects accidental local blob URLs
-    const blobUploadMock = vi.fn().mockResolvedValue('blob:https://example.test/local-preview-123');
-    await expect(
-      submitComplaintWithOptionalPhoto({
-        complaint: baseComplaint,
-        selectedPhotoFile: makeFakeFile(2048, 'image/jpeg', 'phone_camera_photo.jpg'),
-        uploadPhoto: blobUploadMock,
-        onSubmit: onSubmitMock,
-      })
-    ).rejects.toThrow(/valid download URL/i);
-  });
-
-  it('reuses cached download URL and same complaint ID when retrying after a database write failure so no duplicate complaint is created', async () => {
+  it('reuses prepared JPEG and same complaint ID when retrying after a database write failure so no duplicate complaint is created', async () => {
     const validPhoto = makeFakeFile(1024 * 1024, 'image/jpeg', 'evidence.jpg');
     const uploadPhotoMock = vi
       .fn()
-      .mockResolvedValue('https://storage.example.test/complaint-photos/CMP-9001/evidence.jpg?alt=media&token=abc');
+      .mockResolvedValue(jpeg);
 
     let cachedUrl: string | undefined;
     const savedComplaints: Complaint[] = [];
@@ -323,18 +264,18 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
       submitComplaintWithOptionalPhoto({
         complaint: baseComplaint,
         selectedPhotoFile: validPhoto,
-        uploadedPhotoUrl: cachedUrl,
-        onPhotoUploaded: (url) => {
+        preparedPhoto: cachedUrl,
+        onPhotoPrepared: (url) => {
           cachedUrl = url;
         },
-        uploadPhoto: uploadPhotoMock,
+        preparePhoto: uploadPhotoMock,
         onSubmit: onSubmitFlaky,
       })
     ).rejects.toThrow('Transient network failure');
 
     expect(uploadPhotoMock).toHaveBeenCalledTimes(1);
     expect(cachedUrl).toBe(
-      'https://storage.example.test/complaint-photos/CMP-9001/evidence.jpg?alt=media&token=abc'
+      jpeg
     );
     expect(savedComplaints).toHaveLength(0);
 
@@ -342,18 +283,19 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     const retriedResult = await submitComplaintWithOptionalPhoto({
       complaint: baseComplaint,
       selectedPhotoFile: validPhoto,
-      uploadedPhotoUrl: cachedUrl,
-      onPhotoUploaded: (url) => {
+      preparedPhoto: cachedUrl,
+      onPhotoPrepared: (url) => {
         cachedUrl = url;
       },
-      uploadPhoto: uploadPhotoMock,
+      preparePhoto: uploadPhotoMock,
       onSubmit: onSubmitFlaky,
     });
 
     expect(uploadPhotoMock).toHaveBeenCalledTimes(1); // Not uploaded a second time
     expect(savedComplaints).toHaveLength(1);
     expect(savedComplaints[0].id).toBe('CMP-9001');
-    expect(retriedResult.photoUrl).toBe(cachedUrl);
+    expect(retriedResult.photoUrl).toBe(FIRESTORE_PHOTO_URI_PREFIX + baseComplaint.id);
+    expect(onSubmitFlaky).toHaveBeenLastCalledWith(retriedResult, jpeg);
   });
 
   it('renders thumbnails on Recent Complaints cards in DashboardView, shows "Photo unavailable" on load error, and keeps photos off TvDisplayView', async () => {
@@ -368,7 +310,7 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     const complaintWithPhoto: Complaint = {
       ...baseComplaint,
       id: 'CMP-9001',
-      photoUrl: 'https://storage.example.test/complaint-photos/CMP-9001/pipe.jpg?alt=media&token=123',
+      photoUrl: 'https://firebasestorage.googleapis.com/v0/b/nth-baton-wghtt.firebasestorage.app/o/complaint-photos%2FCMP-9001%2Fpipe.jpg?alt=media&token=123',
     };
     const complaintWithoutPhoto: Complaint = {
       ...baseComplaint,
@@ -389,7 +331,7 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
 
     expect(dashboardHtml).toContain('complaint-thumbnail-CMP-9001');
     expect(dashboardHtml).toContain(
-      'https://storage.example.test/complaint-photos/CMP-9001/pipe.jpg?alt=media&amp;token=123'
+      'https://firebasestorage.googleapis.com/v0/b/nth-baton-wghtt.firebasestorage.app/o/complaint-photos%2FCMP-9001%2Fpipe.jpg?alt=media&amp;token=123'
     );
     expect(dashboardHtml).not.toContain('complaint-thumbnail-CMP-9002');
 
@@ -444,22 +386,19 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     );
     expect(tvHtml).not.toContain('<img');
     expect(tvHtml).not.toContain('pipe.jpg');
+    for (const field of ['A-101', 'Test Student', 'Leaking pipe', 'Water dripping under sink']) {
+      expect(tvHtml).not.toContain(field);
+    }
+    const html = renderToStaticMarkup(React.createElement(DashboardComplaintItem, {
+      item: { ...complaintWithPhoto, title: '<script>1</script>', photoUrl: 'https://example.org/x.jpg' },
+      onSelectComplaint: () => {},
+    }));
+    expect(html).toContain('&lt;script&gt;');
+    expect(html).not.toContain('<script>');
+    expect(html).not.toContain('example.org');
   });
 
-  it('identifies storage/unknown bucket 404 errors and resolves firestore://complaint_photos references across devices', async () => {
-    expect(
-      isStorageBucketUnavailableError({
-        code: 'storage/unknown',
-        message: 'FirebaseError: Firebase Storage: An unknown error occurred (storage/unknown)',
-      })
-    ).toBe(true);
-    expect(
-      isStorageBucketUnavailableError({
-        code: 'storage/unauthorized',
-        message: 'User does not have permission to access object.',
-      })
-    ).toBe(false);
-
+  it('requires a fresh authorized read for each private photo', async () => {
     const sampleDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
     getDocMock.mockResolvedValueOnce({
       exists: () => true,
@@ -470,9 +409,8 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     expect(resolved).toBe(sampleDataUrl);
     expect(docMock).toHaveBeenCalledWith({}, 'complaint_photos', 'CMP-7777');
 
-    // Second lookup reads from in-memory cache without another Firestore getDoc call
-    const cached = await resolveComplaintPhotoUrl(`${FIRESTORE_PHOTO_URI_PREFIX}CMP-7777`);
-    expect(cached).toBe(sampleDataUrl);
-    expect(getDocMock).toHaveBeenCalledTimes(1);
+    getDocMock.mockResolvedValueOnce({ data: () => ({ dataUrl: 'data:image/svg+xml;base64,AA==' }) });
+    expect(await resolveComplaintPhotoUrl(FIRESTORE_PHOTO_URI_PREFIX + 'CMP-7777')).toBeNull();
+    expect(getDocMock).toHaveBeenCalledTimes(2);
   });
 });

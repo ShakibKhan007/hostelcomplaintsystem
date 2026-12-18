@@ -1,3 +1,4 @@
+import { csvCell } from '../security';
 import React, { useState } from 'react';
 import { Complaint, formatComplaintDate } from '../types';
 import { PriorityBadge, StatusBadge, CategoryBadge } from './Badges';
@@ -40,16 +41,6 @@ export const DigitalRegisterView: React.FC<DigitalRegisterViewProps> = ({
       'Warden Notes',
     ];
 
-    const escapeCSV = (val: string | undefined | null) => {
-      let stringVal = String(val ?? '').replace(/"/g, '""').replace(/\n/g, ' ');
-      // Neutralize CSV / formula injection (V-15)
-      // Characters =, +, -, @, \t, \r can trigger dynamic execution in spreadsheet viewers
-      if (/^[=+\-@\t\r]/.test(stringVal)) {
-        stringVal = `'${stringVal}`;
-      }
-      return `"${stringVal}"`;
-    };
-
     const rows = complaints.map((c) =>
       [
         c.id,
@@ -64,11 +55,11 @@ export const DigitalRegisterView: React.FC<DigitalRegisterViewProps> = ({
         c.assignedTo || '',
         c.wardenNotes || '',
       ]
-        .map(escapeCSV)
+        .map(csvCell)
         .join(',')
     );
 
-    const csvContent = '\ufeff' + [headers.map(escapeCSV).join(','), ...rows].join('\n');
+    const csvContent = '\ufeff' + [headers.map(csvCell).join(','), ...rows].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');

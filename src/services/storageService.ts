@@ -1,6 +1,6 @@
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
-import { storage, db, auth } from '../firebase';
+import { doc, getDocFromServer } from 'firebase/firestore';
+import { db } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 export const MAX_COMPLAINT_PHOTO_SIZE_MB = 20;
 export const MAX_COMPLAINT_PHOTO_SIZE_BYTES = MAX_COMPLAINT_PHOTO_SIZE_MB * 1024 * 1024; // 20,971,520 bytes (inclusive)
@@ -29,56 +29,48 @@ export interface ComplaintPhotoValidationResult {
   error?: string;
 }
 
-export interface ComplaintPhotoUploadMeta {
-  studentId?: string;
-  blockId?: string;
-}
-
-const resolvedPhotoCache = new Map<string, string>();
-
-export function getCachedComplaintPhoto(photoUrl?: string | null): string | null {
-  if (!photoUrl) return null;
-  const trimmed = photoUrl.trim();
-  if (!trimmed) return null;
-  if (!trimmed.startsWith(FIRESTORE_PHOTO_URI_PREFIX)) {
-    return trimmed;
-  }
-  const docId = trimmed.slice(FIRESTORE_PHOTO_URI_PREFIX.length).trim();
-  return docId ? resolvedPhotoCache.get(docId) ?? null : null;
-}
-
-/**
- * Resolves a stored complaint photoUrl to an image src suitable for <img>.
- * Supports HTTPS Storage URLs directly as well as firestore://complaint_photos/{id} references.
- */
-export async function resolveComplaintPhotoUrl(photoUrl?: string | null): Promise<string | null> {
-  if (!photoUrl) return null;
-  const trimmed = photoUrl.trim();
-  if (!trimmed || trimmed.startsWith('blob:')) return null;
-
-  if (!trimmed.startsWith(FIRESTORE_PHOTO_URI_PREFIX)) {
-    return trimmed;
-  }
-
-  const docId = trimmed.slice(FIRESTORE_PHOTO_URI_PREFIX.length).trim();
-  if (!docId) return null;
-
-  const cached = resolvedPhotoCache.get(docId);
-  if (cached) return cached;
-
+// Accept legacy download links only from this project's photo directory.
+// All new submissions use authenticated Firestore reads instead of bearer URLs.
+export function legacyPhotoUrl(value?: string | null): string | null {
+  if (!value || value.length > MAX_COMPLAINT_PHOTO_URL_LENGTH) return null;
   try {
-    const snap = await getDoc(doc(db, 'complaint_photos', docId));
-    if (!snap.exists()) return null;
-    const data = snap.data();
-    const dataUrl = typeof data?.dataUrl === 'string' ? data.dataUrl.trim() : '';
-    if (!dataUrl || !dataUrl.startsWith('data:image/')) {
-      return null;
-    }
-    resolvedPhotoCache.set(docId, dataUrl);
-    return dataUrl;
-  } catch (err) {
-    console.warn('Could not resolve Firestore complaint photo:', docId, err);
+    const url = new URL(value);
+    const bucket = import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket;
+    const prefix = '/v0/b/' + bucket + '/o/';
+    if (url.origin !== 'https://firebasestorage.googleapis.com' || url.username || url.password ||
+        !url.pathname.startsWith(prefix) || url.searchParams.get('alt') !== 'media' ||
+        !url.searchParams.get('token') || url.hash) return null;
+    const path = decodeURIComponent(url.pathname.slice(prefix.length));
+    return /^complaint-photos\/(?:[A-Za-z0-9_-]+\/){1,2}[A-Za-z0-9_.-]+\.(?:jpe?g|png|webp)$/i.test(path)
+      ? url.href : null;
+  } catch {
     return null;
+  }
+}
+
+export function validJpeg(data: unknown): data is string {
+  return typeof data === 'string' && data.length <= MAX_FIRESTORE_PHOTO_DATA_URL_LENGTH &&
+    /^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+={0,2}$/.test(data);
+}
+
+export async function resolveComplaintPhotoUrl(photoUrl?: string | null): Promise<string | null> {
+  if (!photoUrl?.startsWith(FIRESTORE_PHOTO_URI_PREFIX)) return legacyPhotoUrl(photoUrl);
+  const id = photoUrl.slice(FIRESTORE_PHOTO_URI_PREFIX.length);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
+  const snap = await getDocFromServer(doc(db, 'complaint_photos', id));
+  const data = snap.data()?.dataUrl;
+  return validJpeg(data) ? data : null;
+}
+
+export async function matchesPhotoSignature(file: File): Promise<boolean> {
+  const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const match = (...signature: number[]) => signature.every((b, i) => bytes[i] === b);
+  switch (file.type.toLowerCase()) {
+    case 'image/jpeg':
+    case 'image/jpg': return match(255, 216, 255);
+    case 'image/png': return match(137, 80, 78, 71, 13, 10, 26, 10);
+    case 'image/webp': return match(82, 73, 70, 70) && String.fromCharCode(...bytes.slice(8)) === 'WEBP';
+    default: return false;
   }
 }
 
@@ -99,6 +91,7 @@ export function validateComplaintPhoto(
     };
   }
 
+  if (!Number.isSafeInteger(file.size) || file.size <= 0) return { valid: false, error: UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR };
   if (file.size > MAX_COMPLAINT_PHOTO_SIZE_BYTES) {
     return {
       valid: false,
@@ -112,22 +105,13 @@ export function validateComplaintPhoto(
   };
 }
 
-export function isStorageBucketUnavailableError(err: unknown): boolean {
-  const code = typeof (err as any)?.code === 'string' ? (err as any).code : '';
-  const msg = typeof (err as any)?.message === 'string' ? (err as any).message : String(err || '');
-  return (
-    code === 'storage/unknown' ||
-    code === 'storage/bucket-not-found' ||
-    code === 'storage/project-not-found' ||
-    msg.includes('(storage/unknown)') ||
-    msg.includes('404')
-  );
-}
-
 /**
  * Compresses an image File to a JPEG data URL small enough to fit safely in a Firestore document.
  */
 export async function compressImageFileToDataUrl(file: File): Promise<string> {
+  const check = validateComplaintPhoto(file);
+  if (!check.valid) throw new Error(check.error);
+  if (!(await matchesPhotoSignature(file))) throw new Error(UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR);
   if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof Image === 'undefined') {
     throw new Error('Image compression requires a browser environment.');
   }
@@ -141,6 +125,7 @@ export async function compressImageFileToDataUrl(file: File): Promise<string> {
       imageEl.src = objectUrl;
     });
 
+    if (img.naturalWidth * img.naturalHeight > 40000000) throw new Error('Please choose an image under 40 megapixels.');
     const attempts = [
       { maxDim: 1280, quality: 0.82 },
       { maxDim: 1024, quality: 0.72 },
@@ -167,7 +152,7 @@ export async function compressImageFileToDataUrl(file: File): Promise<string> {
       ctx.drawImage(img, 0, 0, targetW, targetH);
 
       const dataUrl = canvas.toDataURL('image/jpeg', quality);
-      if (dataUrl.length > 0 && dataUrl.length <= MAX_FIRESTORE_PHOTO_DATA_URL_LENGTH) {
+      if (validJpeg(dataUrl)) {
         return dataUrl;
       }
     }
@@ -175,100 +160,5 @@ export async function compressImageFileToDataUrl(file: File): Promise<string> {
     throw new Error('Selected photo could not be compressed under the cloud storage limit.');
   } finally {
     URL.revokeObjectURL(objectUrl);
-  }
-}
-
-async function resolveStudentBlockId(studentId: string, providedBlockId?: string): Promise<string> {
-  const direct = providedBlockId?.trim();
-  if (direct) return direct;
-
-  const userSnap = await getDoc(doc(db, 'users', studentId));
-  if (userSnap.exists()) {
-    const userData = userSnap.data();
-    if (typeof userData.blockId === 'string' && userData.blockId.trim()) {
-      return userData.blockId.trim();
-    }
-    if (typeof userData.hostelCode === 'string' && userData.hostelCode.trim()) {
-      const hostelSnap = await getDoc(doc(db, 'hostels', userData.hostelCode.trim()));
-      if (hostelSnap.exists() && typeof hostelSnap.data()?.blockId === 'string') {
-        return hostelSnap.data().blockId.trim();
-      }
-      return userData.hostelCode.trim();
-    }
-  }
-
-  throw new Error('Cannot save complaint photo without an assigned hostel block.');
-}
-
-/**
- * Cross-device Firestore photo storage fallback when Firebase Storage bucket is unprovisioned.
- */
-export async function uploadComplaintPhotoToFirestore(
-  complaintId: string,
-  file: File,
-  meta?: ComplaintPhotoUploadMeta
-): Promise<string> {
-  const studentId = auth.currentUser?.uid || meta?.studentId?.trim();
-  if (!studentId) {
-    throw new Error('Authentication required to upload photo proof.');
-  }
-
-  const blockId = await resolveStudentBlockId(studentId, meta?.blockId);
-  const dataUrl = await compressImageFileToDataUrl(file);
-
-  await setDoc(doc(db, 'complaint_photos', complaintId), {
-    id: complaintId,
-    studentId,
-    blockId: blockId.slice(0, 64),
-    dataUrl,
-    contentType: 'image/jpeg',
-    createdAt: serverTimestamp(),
-  });
-
-  resolvedPhotoCache.set(complaintId, dataUrl);
-  return `${FIRESTORE_PHOTO_URI_PREFIX}${complaintId}`;
-}
-
-/**
- * Uploads a complaint photo to Firebase Storage and returns the complete download URL.
- * If the Firebase Storage bucket is unavailable/unprovisioned (storage/unknown),
- * falls back to compressed cross-device storage in Firestore /complaint_photos/{complaintId}.
- */
-export async function uploadComplaintPhoto(
-  complaintId: string,
-  file: File,
-  meta?: ComplaintPhotoUploadMeta
-): Promise<string> {
-  const validation = validateComplaintPhoto(file);
-  if (!validation.valid || !validation.contentType) {
-    throw new Error(validation.error || UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR);
-  }
-
-  // Sanitize filename and bound its length so long mobile camera filenames do not produce oversized URLs
-  const rawCleanName = (file.name || 'photo.jpg').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const cleanName =
-    rawCleanName.length > 80 ? rawCleanName.slice(rawCleanName.length - 80) : rawCleanName;
-  const filename = `${Date.now()}_${cleanName}`;
-  const storagePath = `complaint-photos/${complaintId}/${filename}`;
-  const fileRef = ref(storage, storagePath);
-
-  try {
-    const snapshot = await uploadBytes(fileRef, file, {
-      contentType: validation.contentType,
-    });
-
-    const downloadUrl = (await getDownloadURL(snapshot.ref)).trim();
-    if (!downloadUrl || downloadUrl.startsWith('blob:')) {
-      throw new Error('Storage did not return a valid download URL.');
-    }
-    return downloadUrl;
-  } catch (err) {
-    if (isStorageBucketUnavailableError(err) && typeof document !== 'undefined') {
-      console.warn(
-        'Firebase Storage bucket unavailable; saving compressed photo to Firestore complaint_photos.'
-      );
-      return await uploadComplaintPhotoToFirestore(complaintId, file, meta);
-    }
-    throw err;
   }
 }

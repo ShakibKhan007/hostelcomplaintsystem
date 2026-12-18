@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import {
   FIRESTORE_PHOTO_URI_PREFIX,
-  getCachedComplaintPhoto,
+  legacyPhotoUrl,
   resolveComplaintPhotoUrl,
 } from '../services/storageService';
 
@@ -11,7 +11,7 @@ export function useResolvedPhotoUrl(
 ) {
   const trimmed = photoUrl?.trim() || '';
   const isFirestoreRef = trimmed.startsWith(FIRESTORE_PHOTO_URI_PREFIX);
-  const initialCached = getCachedComplaintPhoto(trimmed);
+  const initialCached = legacyPhotoUrl(trimmed);
 
   const [src, setSrc] = useState<string | null>(() => {
     if (initialPhotoError || !trimmed || trimmed.startsWith('blob:')) return null;
@@ -39,13 +39,13 @@ export function useResolvedPhotoUrl(
     }
 
     if (!isFirestoreRef) {
-      setSrc(trimmed);
+      setSrc(initialCached);
       setIsLoading(false);
-      setHasError(false);
+      setHasError(!initialCached);
       return;
     }
 
-    const cached = getCachedComplaintPhoto(trimmed);
+    const cached = initialCached;
     if (cached) {
       setSrc(cached);
       setIsLoading(false);
@@ -54,6 +54,7 @@ export function useResolvedPhotoUrl(
     }
 
     let cancelled = false;
+    setSrc(null);
     setIsLoading(true);
     setHasError(false);
 
@@ -82,7 +83,7 @@ export function useResolvedPhotoUrl(
     return () => {
       cancelled = true;
     };
-  }, [trimmed, isFirestoreRef, initialPhotoError]);
+  }, [initialCached, trimmed, isFirestoreRef, initialPhotoError]);
 
   return {
     src,

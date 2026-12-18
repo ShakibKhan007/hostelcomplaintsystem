@@ -1,13 +1,9 @@
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { getStorage } from 'firebase/storage';
 import {
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   memoryLocalCache,
-  doc,
-  getDocFromServer,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -24,16 +20,12 @@ const activeConfig = {
 
 // Initialize Firebase App
 const app = initializeApp(activeConfig);
-
-// Build localCache with persistent IndexedDB fallback to memory cache for cross-origin iframe resilience
-function createLocalCache() {
-  try {
-    return persistentLocalCache({
-      tabManager: persistentMultipleTabManager(),
-    });
-  } catch {
-    return memoryLocalCache();
-  }
+const siteKey = import.meta.env.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY?.trim();
+if (siteKey) {
+  initializeAppCheck(app, {
+    provider: new ReCaptchaEnterpriseProvider(siteKey),
+    isTokenAutoRefreshEnabled: true,
+  });
 }
 
 // Initialize Firestore with experimentalForceLongPolling enabled so proxies/firewalls/iframes
@@ -41,7 +33,7 @@ function createLocalCache() {
 export const db = initializeFirestore(
   app,
   {
-    localCache: createLocalCache(),
+    localCache: memoryLocalCache(),
     experimentalForceLongPolling: true,
   },
   activeConfig.firestoreDatabaseId
@@ -51,8 +43,6 @@ export const db = initializeFirestore(
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
-// Initialize Storage
-export const storage = getStorage(app);
 
 // Standardized Operation types for error reporting
 export enum OperationType {
@@ -74,58 +64,12 @@ export function isFirestoreOfflineError(error: unknown): boolean {
   );
 }
 
-// Validate Connection to Firestore on initial boot
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    // Ignore transient offline or permission-denied errors on the closed 'test/connection' doc
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore connection check: operating in offline/cached mode until network stabilizes.');
-    }
+// Never serialize the authenticated account or document paths into UI errors.
+export function handleFirestoreError(error: unknown, operation: OperationType, _path: string | null): never {
+  const code = (error as {code?: string} | null)?.code;
+  if (isFirestoreOfflineError(error) || code === 'unavailable') {
+    throw new Error('Connection unavailable. Reconnect and retry.');
   }
+  if (code === 'permission-denied') throw new Error('permission-denied: Access denied.');
+  throw new Error('Database ' + operation + ' failed. Please retry.');
 }
-testConnection();
-
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
-}
-
-export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData?.map((provider) => ({
-        providerId: provider.providerId,
-        email: provider.email,
-      })) || [],
-    },
-    operationType,
-    path,
-  };
-  if (isFirestoreOfflineError(error)) {
-    console.warn('Firestore temporarily offline during operation:', operationType, path);
-    return;
-  }
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
-

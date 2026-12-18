@@ -86,6 +86,9 @@ export async function resolveAuthenticatedProfile(
   }
 ): Promise<RoleResolutionResult> {
   const userEmail = normalizeEmailKey(firebaseUser.email || '');
+  if (!userEmail || !firebaseUser.emailVerified) {
+    return { status: 'error', code: 'unverified_email', error: 'Sign in with a verified email address.' };
+  }
   const intendedRole = options?.intendedRole;
   const inviteCode = options?.inviteCode || undefined;
   const invitedHostelName = options?.invitedHostelName || undefined;
@@ -93,19 +96,6 @@ export async function resolveAuthenticatedProfile(
   // 1. Read /users/{uid} and authoritative /email_roles/{email}
   const existingProfile = await getUserProfileFromDb(firebaseUser.uid);
   const emailLock = userEmail ? await getEmailRoleLock(userEmail) : null;
-
-  // 1b. Offline fallback: if Firestore is temporarily unreachable, fall back to cached localStorage profile for the same UID
-  if (!existingProfile && !emailLock) {
-    try {
-      const cachedRaw = localStorage.getItem('hostel_user');
-      if (cachedRaw) {
-        const cached = JSON.parse(cachedRaw) as AuthUser;
-        if (cached && cached.id === firebaseUser.uid) {
-          return { status: 'ok', profile: cached };
-        }
-      }
-    } catch {}
-  }
 
   // 2. Authoritative Warden resolution: MUST come from /email_roles/{email}
   if (emailLock?.role === 'warden') {
@@ -140,7 +130,7 @@ export async function resolveAuthenticatedProfile(
         };
       }
       staffRecord = await getStaffMemberByEmail(userEmail);
-      if (!staffRecord || staffRecord.status !== 'active' || staffRecord.blockId !== blockId) {
+      if (!staffRecord || staffRecord.email !== userEmail || staffRecord.id !== emailLock.staffId || staffRecord.status !== 'active' || staffRecord.blockId !== blockId) {
         return {
           status: 'error',
           code: 'inactive_staff',
@@ -207,7 +197,7 @@ export async function resolveAuthenticatedProfile(
     return { status: 'ok', profile: wardenProfile };
   }
 
-  // 3. Existing /users/{uid} warden profile missing /email_roles/{email} -> prompt for Master Code
+  // 3. Existing /users/{uid} warden profile missing /email_roles/{email} -> prompt for the master code
   if (existingProfile?.role === 'warden' && !emailLock) {
     if (!firebaseUser.emailVerified || !userEmail) {
       return {

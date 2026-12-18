@@ -1,3 +1,4 @@
+import { safeJoinCode } from '../security';
 import React, { useState, useEffect } from 'react';
 import { AuthUser } from '../types';
 import {
@@ -46,12 +47,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const [inviteCode] = useState<string | null>(() => {
     try {
-      const code = new URLSearchParams(window.location.search).get('joinCode');
+      const code = safeJoinCode(new URLSearchParams(window.location.search).get('joinCode'));
       if (code) {
-        localStorage.setItem('pending_join_code', code.toUpperCase().trim());
+        sessionStorage.setItem('pending_join_code', code);
+        const url = new URL(window.location.href);
+        url.searchParams.delete('joinCode');
+        window.history.replaceState(window.history.state, '', url);
         return code.toUpperCase().trim();
       }
-      return localStorage.getItem('pending_join_code');
+      return safeJoinCode(sessionStorage.getItem('pending_join_code'));
     } catch {
       return null;
     }
@@ -120,7 +124,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
       try {
         sessionStorage.removeItem('pending_portal_role');
-        localStorage.setItem('hostel_user', JSON.stringify(resolution.profile));
       } catch {}
 
       if (resolution.status === 'redirect') {
@@ -135,7 +138,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (err.code === 'auth/popup-blocked') {
         setError('Popup was blocked by your browser. Please allow popups for this site.');
       } else {
-        setError(err.message || 'Google sign-in failed. Please try again.');
+        setError('Google sign-in failed. Please try again.');
       }
     } finally {
       setInteractiveAuthInProgress(false);
@@ -148,7 +151,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
 
     const cleanEmail = email.trim().toLowerCase();
-    const cleanPassword = password.trim();
+    const cleanPassword = password;
 
     if (!cleanEmail || !cleanPassword) {
       setError('Please enter both your email address and password.');
@@ -189,9 +192,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         return;
       }
 
-      try {
-        localStorage.setItem('hostel_user', JSON.stringify(resolution.profile));
-      } catch {}
 
       if (resolution.status === 'redirect') {
         onLoginSuccess(resolution.profile, resolution.redirectNotice);
@@ -208,7 +208,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       ) {
         setError('Invalid email or password. Try signing in with Google above.');
       } else {
-        setError(err.message || 'Sign-in failed. Please check your credentials.');
+        setError('Sign-in failed. Please check your credentials.');
       }
     } finally {
       setInteractiveAuthInProgress(false);

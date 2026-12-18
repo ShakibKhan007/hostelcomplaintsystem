@@ -1,5 +1,6 @@
+import { CATEGORIES } from '../data/mockData';
 import React, { useState, useEffect } from 'react';
-import { Complaint, formatComplaintDate } from '../types';
+import { Complaint } from '../types';
 import { PriorityBadge, StatusBadge, CategoryBadge } from './Badges';
 import {
   Tv,
@@ -9,7 +10,6 @@ import {
   ArrowLeft,
   Radio,
   ShieldCheck,
-  ShieldAlert,
 } from 'lucide-react';
 
 interface TvDisplayViewProps {
@@ -22,34 +22,6 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({ complaints, onExit
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
   );
-  // Default to privacy mode enabled for public/reception screens (V-16)
-  const [maskPii, setMaskPii] = useState(true);
-
-  // Mask student full name for public lobby displays (e.g. "Arun Kumar" -> "Arun K.")
-  const maskStudentName = (name: string) => {
-    if (!maskPii) return name;
-    if (!name || name.trim().length === 0) return 'Resident';
-    const parts = name.trim().split(/\s+/);
-    if (parts.length === 1) {
-      return parts[0].length > 2 ? `${parts[0].slice(0, 2)}***` : `${parts[0]}*`;
-    }
-    const first = parts[0];
-    const lastInitial = parts[parts.length - 1][0].toUpperCase();
-    return `${first} ${lastInitial}.`;
-  };
-
-  // Mask room number for public lobby displays (e.g. "204" -> "2**", "A-204" -> "A-2**")
-  const maskRoomNumber = (room: string) => {
-    if (!maskPii) return room;
-    if (!room || room.trim().length === 0) return '***';
-    const clean = room.trim();
-    if (clean.length <= 2) return `${clean[0]}*`;
-    const visibleLength = Math.max(1, Math.floor(clean.length / 2));
-    const prefix = clean.slice(0, visibleLength);
-    const masked = '*'.repeat(clean.length - visibleLength);
-    return `${prefix}${masked}`;
-  };
-
   useEffect(() => {
     const timer = setInterval(() => {
       setCurrentTime(new Date());
@@ -186,20 +158,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({ complaints, onExit
               </div>
             </div>
 
-            {/* Privacy Masking Toggle for Public Lobby Screens (V-16) */}
-            <button
-              onClick={() => setMaskPii(!maskPii)}
-              className={`flex items-center gap-1.5 px-3 py-2 neu-btn rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                maskPii
-                  ? 'text-emerald-400 border border-emerald-500/30'
-                  : 'text-amber-400 border border-amber-500/30'
-              }`}
-              title={maskPii ? 'Resident PII is masked for lobby protection. Click to unmask.' : 'Resident PII is visible. Click to mask.'}
-            >
-              {maskPii ? <ShieldCheck className="w-4 h-4" /> : <ShieldAlert className="w-4 h-4" />}
-              <span className="hidden sm:inline">{maskPii ? 'PII Masked' : 'PII Visible'}</span>
-            </button>
-
+            <span className="flex items-center gap-2 text-emerald-400 text-xs"><ShieldCheck size={16} /> Private details hidden</span>
             {/* Fullscreen Toggle */}
             <button
               onClick={toggleFullscreen}
@@ -209,15 +168,15 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({ complaints, onExit
               {isFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
             </button>
 
-            {/* Return to Warden Console / Exit Button */}
+            {/* Sign out on exit */}
             {onExit && (
               <button
                 onClick={onExit}
                 className="flex items-center gap-2 px-4 py-2.5 neu-btn rounded-xl font-syne text-xs font-bold text-white hover:text-white transition-all cursor-pointer"
-                title="Exit Live Monitor and return to Warden Dashboard"
+                title="Exit monitor and sign out"
               >
                 <ArrowLeft className="w-4 h-4" />
-                <span>Exit Monitor</span>
+                <span>Sign out</span>
               </button>
             )}
           </div>
@@ -287,23 +246,13 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({ complaints, onExit
                 >
                   <div className="flex items-start justify-between gap-2 mb-1">
                     <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-0.5 neu-inset-sm rounded-lg text-slate-200 font-mono font-bold text-xs">
-                        Room {maskRoomNumber(item.room)}
-                      </span>
-                      <CategoryBadge category={item.category} />
+                      <CategoryBadge category={CATEGORIES.includes(item.category) ? item.category : 'Other'} />
                     </div>
                     <PriorityBadge priority={item.priority} size="sm" />
                   </div>
 
-                  <h4 className="font-semibold text-sm sm:text-base text-white line-clamp-1">
-                    {item.title}
-                  </h4>
-                  <p className="text-xs text-slate-400 line-clamp-2 mt-1">{item.desc}</p>
-
                   <div className="flex items-center justify-between pt-3 mt-2 border-t border-white/10 text-xs text-slate-400">
-                    <span>
-                      {maskStudentName(item.student)} · {formatComplaintDate(item)}
-                    </span>
+                    <span>Maintenance request</span>
                     <StatusBadge status={item.status} size="sm" />
                   </div>
                 </div>
@@ -329,7 +278,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({ complaints, onExit
               onClick={onExit}
               className="text-slate-300 hover:text-white underline cursor-pointer"
             >
-              Exit Live Monitor
+              Sign out
             </button>
           )}
         </div>

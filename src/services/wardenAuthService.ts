@@ -117,9 +117,5 @@ export async function verifyHostelCode(rawCode: string): Promise<HostelBlock | n
     console.warn('Cloud lookup error for hostel code:', err);
   }
 
-  if (DEFAULT_HOSTEL_BLOCKS[code]) {
-    return DEFAULT_HOSTEL_BLOCKS[code];
-  }
-
   return null;
 }
