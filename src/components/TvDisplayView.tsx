@@ -1,6 +1,6 @@
 import { CATEGORIES } from '../data/mockData';
 import React, { useState, useEffect } from 'react';
-import { Complaint } from '../types';
+import { Complaint, formatComplaintDate } from '../types';
 import { PriorityBadge, StatusBadge, CategoryBadge } from './Badges';
 import {
   Tv,
@@ -10,7 +10,25 @@ import {
   ArrowLeft,
   Radio,
   ShieldCheck,
+  CalendarDays,
+  DoorOpen,
 } from 'lucide-react';
+
+// Include categories used by existing quick suggestions without displaying arbitrary labels.
+const tvCategories = new Set<string>([...CATEGORIES, 'Civil', 'Network']);
+
+// Free-text fields may contain contact details even when the profile is hidden.
+function displayText(value: string | undefined) {
+  return typeof value === 'string' ? value.trim()
+    .replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, '[email hidden]')
+    .replace(/\+?\d(?:[ .()-]*\d){9,}/g, '[phone hidden]') : '';
+}
+
+function roomLabel(value: string) {
+  const room = displayText(value);
+  if (!room || room === 'N/A' || room === 'Unassigned') return 'Room unavailable';
+  return /^room\b/i.test(room) ? room : 'Room ' + room;
+}
 
 interface TvDisplayViewProps {
   complaints: Complaint[];
@@ -158,7 +176,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({ complaints, onExit
               </div>
             </div>
 
-            <span className="flex items-center gap-2 text-emerald-400 text-xs"><ShieldCheck size={16} /> Private details hidden</span>
+            <span className="flex items-center gap-2 text-emerald-400 text-xs"><ShieldCheck size={16} /> Profiles &amp; photos hidden</span>
             {/* Fullscreen Toggle */}
             <button
               onClick={toggleFullscreen}
@@ -233,29 +251,40 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({ complaints, onExit
             <span className="text-xs text-slate-400">Sorted by urgency</span>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 max-h-[560px] overflow-y-auto pr-1">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[560px] overflow-y-auto pr-1">
             {urgentList.length > 0 ? (
               urgentList.map((item) => (
-                <div
+                <article
                   key={item.id}
-                  className={`neu-card p-5 rounded-2xl transition-all space-y-2 ${
+                  className={`neu-card min-w-0 px-4 py-3 rounded-2xl flex flex-col gap-2 ${
                     item.priority === 'High'
                       ? 'border border-rose-500/40 bg-rose-950/20'
                       : ''
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2 mb-1">
-                    <div className="flex items-center gap-2">
-                      <CategoryBadge category={CATEGORIES.includes(item.category) ? item.category : 'Other'} />
-                    </div>
-                    <PriorityBadge priority={item.priority} size="sm" />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="mr-auto">
+                      <CategoryBadge category={tvCategories.has(item.category) ? item.category : 'Other'} />
+                    </span>
+                    <PriorityBadge priority={item.priority} />
+                    <StatusBadge status={item.status} />
                   </div>
 
-                  <div className="flex items-center justify-between pt-3 mt-2 border-t border-white/10 text-xs text-slate-400">
-                    <span>Maintenance request</span>
-                    <StatusBadge status={item.status} size="sm" />
+                  <h4 dir="auto" className="text-lg font-bold leading-snug text-white [overflow-wrap:anywhere]">
+                    {displayText(item.title) || 'Untitled complaint'}
+                  </h4>
+
+                  <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
+                    <span className="flex items-center gap-1.5 text-sm font-bold text-blue-300 min-w-0 [overflow-wrap:anywhere]">
+                      <DoorOpen aria-hidden="true" className="w-4 h-4 shrink-0" />
+                      {roomLabel(item.room)}
+                    </span>
+                    <span className="flex items-center gap-1.5 text-xs text-slate-300">
+                      <CalendarDays aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
+                      {item.createdAt || item.date ? 'Submitted ' + formatComplaintDate(item) : 'Date unavailable'}
+                    </span>
                   </div>
-                </div>
+                </article>
               ))
             ) : (
               <div className="col-span-full py-16 flex flex-col items-center justify-center text-center text-xs text-slate-400 gap-3">
@@ -272,7 +301,7 @@ export const TvDisplayView: React.FC<TvDisplayViewProps> = ({ complaints, onExit
           HostelCare Digital Grievance System · TV Live Kiosk Screen
         </div>
         <div className="flex items-center gap-3">
-          <span>Press <kbd className="px-1.5 py-0.5 neu-inset-sm rounded text-[10px] text-white">Esc</kbd> to return to console</span>
+          <span>Press <kbd className="px-1.5 py-0.5 neu-inset-sm rounded text-[10px] text-white">Esc</kbd> to {isFullscreen ? 'exit fullscreen' : 'sign out'}</span>
           {onExit && (
             <button
               onClick={onExit}

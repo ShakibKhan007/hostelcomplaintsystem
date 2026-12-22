@@ -274,6 +274,7 @@ describe('Complaint photos (20 MB input, 100 KB output)', () => {
 
     expect(html).toContain('Original up to 20 MB');
     expect(html).toContain('Automatically compressed to 100 KB or less');
+    expect(html).toContain('The hostel TV shows your complaint title and room number');
     expect(html).toContain(`accept="${ALLOWED_COMPLAINT_PHOTO_ACCEPT}"`);
     expect(html).not.toContain('Max 5MB');
     expect(html).not.toContain('accept="image/*"');
@@ -436,7 +437,10 @@ describe('Complaint photos (20 MB input, 100 KB output)', () => {
     );
     expect(tvHtml).not.toContain('<img');
     expect(tvHtml).not.toContain('pipe.jpg');
-    for (const field of ['A-101', 'Test Student', 'Leaking pipe', 'Water dripping under sink']) {
+    for (const field of ['Room A-101', 'Leaking pipe', 'Loose window latch', 'Plumbing', 'Medium', 'New', 'Submitted 01 Dec 2026']) {
+      expect(tvHtml).toContain(field);
+    }
+    for (const field of ['Test Student', 'student-1', 'Water dripping under sink', 'Maintenance request']) {
       expect(tvHtml).not.toContain(field);
     }
     const html = renderToStaticMarkup(React.createElement(DashboardComplaintItem, {
@@ -446,6 +450,29 @@ describe('Complaint photos (20 MB input, 100 KB output)', () => {
     expect(html).toContain('&lt;script&gt;');
     expect(html).not.toContain('<script>');
     expect(html).not.toContain('example.org');
+  });
+
+  it('orders active TV tickets by priority and uses the server date without exposing private fields', async () => {
+    const { TvDisplayView } = await import('../src/components/TvDisplayView');
+    const tvHtml = renderToStaticMarkup(React.createElement(TvDisplayView, {
+      complaints: [
+        { ...baseComplaint, id: 'low', title: 'Loose latch', priority: 'Low', room: '', date: '' },
+        { ...baseComplaint, id: 'closed', title: 'Finished repair', status: 'Resolved' },
+        { ...baseComplaint, id: 'high', title: 'Pipe <b>burst</b> +91 98765 43210 resident@example.com',
+          priority: 'High', status: 'In Progress', room: 'Room 210', wardenNotes: 'Internal only',
+          createdAt: { seconds: Date.UTC(2026, 11, 12, 12) / 1000 } as Complaint['createdAt'] },
+      ],
+    }));
+    expect(tvHtml).toContain('Pipe &lt;b&gt;burst&lt;/b&gt;');
+    expect(tvHtml).toContain('Loose latch');
+    expect(tvHtml.indexOf('Pipe &lt;')).toBeLessThan(tvHtml.indexOf('Loose latch'));
+    expect(tvHtml).toContain('Submitted 12 Dec 2026');
+    expect(tvHtml).toContain('Room 210');
+    expect(tvHtml).toContain('Room unavailable');
+    expect(tvHtml).toContain('Date unavailable');
+    for (const field of ['Finished repair', 'Room Room', 'Internal only', '98765', 'resident@example.com', '<b>burst</b>']) {
+      expect(tvHtml).not.toContain(field);
+    }
   });
 
   it('requires a fresh authorized read for each private photo', async () => {
