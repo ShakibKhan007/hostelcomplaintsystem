@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { publishUsage } from '../scripts/storage/usage.mjs';
+import { expect } from 'vitest';
 import { describe, it, beforeAll, afterAll, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,6 +12,8 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
   Bytes,
+  collection,
+  getDocs,
   doc,
   getDoc,
   setDoc,
@@ -1433,6 +1437,35 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     );
   });
 
+  it('restricts storage readings to verified active wardens and forbids client writes', async () => {
+    const path = 'warden_metrics/storage';
+    const report = { usedBytes: 1234, databaseBytes: 999, databaseCount: 2, emptyDatabases: 0, measuredAt: Date.now() };
+    await publishUsage({ projectId: PROJECT_ID, firestoreDatabaseId: '(default)' }, {
+      async patch(url: string, data: unknown) {
+        const response = await fetch('http://127.0.0.1:8080/v1' + url, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner' },
+          body: JSON.stringify(data),
+        });
+        expect(response.ok).toBe(true);
+      },
+    }, report);
+    for (const ctx of [chiefACtx(), staffACtx(), chiefBCtx()]) {
+      const db = ctx.firestore();
+      const snap = await assertSucceeds(getDoc(doc(db, path)));
+      expect(snap.data()).toEqual(report);
+      await assertFails(getDocs(collection(db, 'warden_metrics')));
+      await assertFails(getDoc(doc(db, 'warden_metrics/other')));
+      await assertFails(updateDoc(doc(db, path), { usedBytes: 0 }));
+      await assertFails(deleteDoc(doc(db, path)));
+    }
+    for (const ctx of [studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL),
+      inactiveStaffCtx(), testEnv.unauthenticatedContext()]) {
+      const metric = doc(ctx.firestore(), path);
+      await assertFails(getDoc(metric));
+      await assertFails(setDoc(metric, { usedBytes: 0 }));
+    }
+  });
+
   it('enforces ownership, block scope and atomic photo creation/deletion', async () => {
     const db = studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL).firestore();
     const chief = chiefACtx().firestore();
@@ -1455,7 +1488,16 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       .set(t, ticket).set(p, data).commit();
     await assertFails(commit({ ...photo, dataUrl: 'data:image/svg+xml;base64,AA==' }));
     await assertFails(commit({ ...photo, blockId: 'BLOCK-B' }));
-    await assertSucceeds(commit());
+    const jpegAtSize = (size: number) => {
+      const bytes = Buffer.alloc(size);
+      bytes.set([0xff, 0xd8, 0xff]);
+      return { ...photo, dataUrl: 'data:image/jpeg;base64,' + bytes.toString('base64') };
+    };
+    // The first two oversized photos have the same Base64 length as 100,000 bytes.
+    for (const size of [100_001, 100_002, 100_003]) {
+      await assertFails(commit(jpegAtSize(size)));
+    }
+    await assertSucceeds(commit(jpegAtSize(100_000)));
     const { photoUrl, ...next } = { ...ticket, id: 'CMP-NEXT' };
     await assertFails(submitTicket(db, ticket.studentId, next.id, next));
     await assertFails(deleteDoc(doc(db, 'complaint_limits', ticket.studentId)));

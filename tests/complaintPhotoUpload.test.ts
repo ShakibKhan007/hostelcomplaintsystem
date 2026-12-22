@@ -49,6 +49,8 @@ import {
   matchesPhotoSignature,
   resolveComplaintPhotoUrl,
   compressImageFileToDataUrl,
+  jpegByteSize,
+  validJpeg,
   validateComplaintPhoto,
 } from '../src/services/storageService';
 const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
@@ -83,7 +85,13 @@ const baseComplaint: Omit<Complaint, 'photoUrl'> = {
   block: 'Block A',
 };
 
-describe('Complaint photo validation and upload service (20 MB inclusive limit)', () => {
+function jpegAtSize(size: number): string {
+  const bytes = Buffer.alloc(size);
+  bytes.set([0xff, 0xd8, 0xff]);
+  return 'data:image/jpeg;base64,' + bytes.toString('base64');
+}
+
+describe('Complaint photos (20 MB input, 100 KB output)', () => {
   beforeEach(() => {
     getDocMock.mockReset();
   });
@@ -203,7 +211,48 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
     expect(onSubmitMock).toHaveBeenCalledTimes(1);
   });
 
-  it('renders SubmitComplaintView with matching 20 MB hint and JPEG/PNG/WebP accept attribute', () => {
+  it('enforces the decoded JPEG size, including Base64 padding, on new submissions only', async () => {
+    for (const size of [99_999, 100_000, 100_001, 100_002, 100_003]) {
+      const data = jpegAtSize(size);
+      expect(jpegByteSize(data)).toBe(size);
+      expect(validJpeg(data)).toBe(size <= 100_000);
+    }
+    const legacy = jpegAtSize(300_000);
+    getDocMock.mockResolvedValueOnce({ data: () => ({ dataUrl: legacy }) });
+    expect(await resolveComplaintPhotoUrl(FIRESTORE_PHOTO_URI_PREFIX + 'CMP-OLD')).toBe(legacy);
+    const onSubmit = vi.fn();
+    await expect(submitComplaintWithOptionalPhoto({
+      complaint: baseComplaint, selectedPhotoFile: makeFakeFile(500_000, 'image/jpeg'),
+      preparedPhoto: legacy, onSubmit,
+    })).rejects.toThrow(/Photo upload failed/);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('tries smaller JPEGs until one fits and fails safely if none do', async () => {
+    const file = new File([new Uint8Array([255, 216, 255])], 'photo.jpg', { type: 'image/jpeg' });
+    const tooLarge = jpegAtSize(100_001);
+    const fits = jpegAtSize(100_000);
+    const toDataURL = vi.fn().mockReturnValueOnce(tooLarge).mockReturnValueOnce(fits).mockReturnValue(tooLarge);
+    vi.stubGlobal('Image', class {
+      naturalWidth = 3000;
+      naturalHeight = 2000;
+      onload!: () => void;
+      set src(_url: string) { this.onload(); }
+    });
+    vi.stubGlobal('document', { createElement: () => ({
+      getContext: () => ({ fillRect: vi.fn(), drawImage: vi.fn() }),
+      toDataURL,
+    }) });
+    try {
+      expect(await compressImageFileToDataUrl(file)).toBe(fits);
+      expect(toDataURL).toHaveBeenCalledTimes(2);
+      await expect(compressImageFileToDataUrl(file)).rejects.toThrow(/100 KB/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('shows both the original and compressed limits and the JPEG/PNG/WebP accept attribute', () => {
     const approvedStudent: StudentUser = {
       id: 'student-1',
       name: 'Test Student',
@@ -223,7 +272,8 @@ describe('Complaint photo validation and upload service (20 MB inclusive limit)'
       })
     );
 
-    expect(html).toContain('Maximum photo size is 20 MB.');
+    expect(html).toContain('Original up to 20 MB');
+    expect(html).toContain('Automatically compressed to 100 KB or less');
     expect(html).toContain(`accept="${ALLOWED_COMPLAINT_PHOTO_ACCEPT}"`);
     expect(html).not.toContain('Max 5MB');
     expect(html).not.toContain('accept="image/*"');

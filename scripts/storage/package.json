@@ -1,0 +1,8 @@
+{
+  "name": "hostelcare-storage-reporter",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "firebase-tools": "16.0.1"
+  }
+}

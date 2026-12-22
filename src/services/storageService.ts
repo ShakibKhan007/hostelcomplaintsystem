@@ -21,7 +21,11 @@ export const UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR =
 
 export const MAX_COMPLAINT_PHOTO_URL_LENGTH = 2048;
 export const FIRESTORE_PHOTO_URI_PREFIX = 'firestore://complaint_photos/';
-export const MAX_FIRESTORE_PHOTO_DATA_URL_LENGTH = 650_000;
+// The 20 MB limit applies to local originals. Only the resulting JPEG is submitted.
+export const MAX_COMPRESSED_PHOTO_BYTES = 100_000;
+const JPEG_PREFIX = 'data:image/jpeg;base64,';
+const MAX_UPLOAD_LENGTH = JPEG_PREFIX.length + 4 * Math.ceil(MAX_COMPRESSED_PHOTO_BYTES / 3);
+const LEGACY_READ_LENGTH = 650_000;
 
 export interface ComplaintPhotoValidationResult {
   valid: boolean;
@@ -48,9 +52,20 @@ export function legacyPhotoUrl(value?: string | null): string | null {
   }
 }
 
-export function validJpeg(data: unknown): data is string {
-  return typeof data === 'string' && data.length <= MAX_FIRESTORE_PHOTO_DATA_URL_LENGTH &&
+function isJpegDataUrl(data: unknown, maxLength: number): data is string {
+  return typeof data === 'string' && data.length <= maxLength &&
+    (data.length - JPEG_PREFIX.length) % 4 === 0 &&
     /^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+={0,2}$/.test(data);
+}
+
+// Each Base64 quartet encodes three bytes, less any trailing padding.
+export function jpegByteSize(data: string): number {
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return (data.length - JPEG_PREFIX.length) / 4 * 3 - padding;
+}
+
+export function validJpeg(data: unknown): data is string {
+  return isJpegDataUrl(data, MAX_UPLOAD_LENGTH) && jpegByteSize(data) <= MAX_COMPRESSED_PHOTO_BYTES;
 }
 
 export async function resolveComplaintPhotoUrl(photoUrl?: string | null): Promise<string | null> {
@@ -59,7 +74,7 @@ export async function resolveComplaintPhotoUrl(photoUrl?: string | null): Promis
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
   const snap = await getDocFromServer(doc(db, 'complaint_photos', id));
   const data = snap.data()?.dataUrl;
-  return validJpeg(data) ? data : null;
+  return isJpegDataUrl(data, LEGACY_READ_LENGTH) ? data : null;
 }
 
 export async function matchesPhotoSignature(file: File): Promise<boolean> {
@@ -106,7 +121,7 @@ export function validateComplaintPhoto(
 }
 
 /**
- * Compresses an image File to a JPEG data URL small enough to fit safely in a Firestore document.
+ * Re-encode from the original at each step to avoid compounding JPEG artifacts.
  */
 export async function compressImageFileToDataUrl(file: File): Promise<string> {
   const check = validateComplaintPhoto(file);
@@ -129,8 +144,11 @@ export async function compressImageFileToDataUrl(file: File): Promise<string> {
     const attempts = [
       { maxDim: 1280, quality: 0.82 },
       { maxDim: 1024, quality: 0.72 },
-      { maxDim: 800, quality: 0.6 },
-      { maxDim: 640, quality: 0.48 },
+      { maxDim: 800, quality: 0.68 },
+      { maxDim: 640, quality: 0.62 },
+      { maxDim: 512, quality: 0.55 },
+      { maxDim: 384, quality: 0.5 },
+      { maxDim: 256, quality: 0.45 },
     ];
 
     for (const { maxDim, quality } of attempts) {
@@ -157,7 +175,7 @@ export async function compressImageFileToDataUrl(file: File): Promise<string> {
       }
     }
 
-    throw new Error('Selected photo could not be compressed under the cloud storage limit.');
+    throw new Error('Could not compress this photo to 100 KB. Try a smaller image.');
   } finally {
     URL.revokeObjectURL(objectUrl);
   }

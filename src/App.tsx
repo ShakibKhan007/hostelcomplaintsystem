@@ -18,6 +18,7 @@ import { StudentPortalView } from './components/StudentPortalView';
 import { TvDisplayView } from './components/TvDisplayView';
 import { ManageComplaintModal } from './components/ManageComplaintModal';
 import { ProfileSetupView } from './components/ProfileSetupView';
+import { WardenStorage } from './components/WardenStorage';
 import { StudentJoinRequestsView } from './components/StudentJoinRequestsView';
 import { BlockStudentsView } from './components/BlockStudentsView';
 import { StaffAdminView } from './components/StaffAdminView';
@@ -103,6 +104,7 @@ export default function App() {
 
   // Complaints state (kept in real-time sync with Firebase Firestore)
   const [complaints, setComplaints] = useState<Complaint[]>([]);
+  const [syncedBlock, setSyncedBlock] = useState<string | null>(null);
   useEffect(clearLegacyData, []);
 
   // Device simulation mode ('auto', 'mobile', 'tablet', 'desktop')
@@ -317,6 +319,7 @@ export default function App() {
 
   // Real-time synchronization with Firebase Firestore (Runs only when session is verified)
   useEffect(() => {
+    setSyncedBlock(null);
     if (isAuthLoading) return;
     if (!currentUser) {
       setComplaints([]);
@@ -332,10 +335,12 @@ export default function App() {
             setComplaints(firestoreComplaints.filter((c) => c.studentId === currentUser.id));
           } else {
             setComplaints(firestoreComplaints);
+            setSyncedBlock(currentUser.blockId ?? null);
           }
         }
       },
       (err) => {
+        setSyncedBlock(null);
         setComplaints([]);
         setSelectedComplaint(null);
         if (err.message.includes('permission-denied')) void signOut(auth);
@@ -584,7 +589,7 @@ export default function App() {
       case 'tv':
         return 'TV / Kiosk Live Monitor';
       case 'profileSetup':
-        return 'Profile & Account Setup';
+        return currentUser.role === 'warden' ? 'Settings' : 'Profile & Account Setup';
       case 'pendingReview':
         return 'Request Under Preview';
     }
@@ -742,6 +747,13 @@ export default function App() {
                   exit={{ opacity: 0, y: -8 }}
                   transition={{ duration: 0.18 }}
                 >
+                  {currentUser.role === 'warden' && currentUser.blockId &&
+                    (currentPage === 'profileSetup' || currentPage === 'dashboard') && (
+                      <WardenStorage
+                        complaints={syncedBlock === currentUser.blockId ? complaints : null}
+                        openSettings={currentPage === 'dashboard' ? () => setCurrentPage('profileSetup') : undefined}
+                      />
+                  )}
                   {isWarden && currentPage === 'dashboard' && (
                     <DashboardView
                       complaints={complaints}

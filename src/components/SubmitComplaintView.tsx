@@ -4,10 +4,9 @@ import { CATEGORIES } from '../data/mockData';
 import { auth } from '../firebase';
 import {
   ALLOWED_COMPLAINT_PHOTO_ACCEPT,
-  UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR,
   compressImageFileToDataUrl,
   validJpeg,
-  matchesPhotoSignature,
+  jpegByteSize,
   FIRESTORE_PHOTO_URI_PREFIX,
   validateComplaintPhoto,
 } from '../services/storageService';
@@ -101,30 +100,21 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
   const [category, setCategory] = useState<ComplaintCategory>('Plumbing');
   const [priority, setPriority] = useState<ComplaintPriority>('Medium');
 
-  // Photo management via private Firestore documents (photoPreviewUrl is a local blob URL for preview only)
-  const [selectedPhotoFile, setSelectedPhotoFile] = useState<File | null>(null);
-  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
-  // Keep a stable draft complaint ID and compressed photo across retries so retrying never creates duplicates
+  // Preview and submit the same JPEG, including when retrying a failed write.
+  const [photo, setPhoto] = useState<
+    | { status: 'compressing' }
+    | { status: 'failed'; message: string }
+    | { status: 'ready'; file: File; data: string }
+    | null
+  >(null);
+  const photoBlocked = photo?.status === 'compressing' || photo?.status === 'failed';
   const pendingComplaintIdRef = React.useRef<string | null>(null);
-  const preparedPhotoCacheRef = React.useRef<{
-    complaintId: string;
-    file: File;
-    photoData: string;
-  } | null>(null);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string>('');
   const [submittedId, setSubmittedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
-
-  useEffect(() => {
-    return () => {
-      if (photoPreviewUrl) {
-        URL.revokeObjectURL(photoPreviewUrl);
-      }
-    };
-  }, [photoPreviewUrl]);
 
   if (isStudent && currentUser && (currentUser as StudentUser).approvalStatus !== 'approved') {
     return (
@@ -163,51 +153,33 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
     const file = e.target.files?.[0];
     // Reset input value so selecting the same file again triggers onChange
     e.target.value = '';
-    if (!file) return;
-
-    const validation = validateComplaintPhoto(file);
-    if (!validation.valid) {
-      setErrorMessage(validation.error);
-      return;
-    }
-
-    if (!await matchesPhotoSignature(file).catch(() => false)) {
-      setErrorMessage(UNSUPPORTED_COMPLAINT_PHOTO_TYPE_ERROR);
-      return;
-    }
-    preparedPhotoCacheRef.current = null;
-    setSelectedPhotoFile(file);
-    const objectUrl = URL.createObjectURL(file);
-    setPhotoPreviewUrl(objectUrl);
+    if (!file || isSubmitting || photo) return;
     setErrorMessage('');
+    setPhoto({ status: 'compressing' });
+    try {
+      const data = await compressImageFileToDataUrl(file);
+      setPhoto({ status: 'ready', file, data });
+    } catch (error) {
+      setPhoto({
+        status: 'failed',
+        message: error instanceof Error ? error.message : 'Could not prepare this photo.',
+      });
+    }
   };
 
   const removePhoto = () => {
-    if (photoPreviewUrl) {
-      URL.revokeObjectURL(photoPreviewUrl);
-    }
-    preparedPhotoCacheRef.current = null;
-    setSelectedPhotoFile(null);
-    setPhotoPreviewUrl(null);
+    setPhoto(null);
     setErrorMessage('');
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting) return;
+    if (isSubmitting || photoBlocked) return;
     setErrorMessage('');
 
     if (!studentName.trim() || !roomNumber.trim() || !title.trim() || !description.trim()) {
       setErrorMessage('Please fill in all required fields.');
       return;
-    }
-
-    if (selectedPhotoFile) {
-      const validation = validateComplaintPhoto(selectedPhotoFile);
-      if (!validation.valid) {
-        setErrorMessage(validation.error);
-        return;
-      }
     }
 
     setIsSubmitting(true);
@@ -228,13 +200,6 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
       const studentBlockId = (currentUser as StudentUser)?.blockId || studentHostelCode;
       const studentBlock =
         currentUser?.block || (currentUser as StudentUser)?.hostelName || 'Main Block';
-
-      const cachedUploadUrl =
-        selectedPhotoFile &&
-        preparedPhotoCacheRef.current?.complaintId === complaintId &&
-        preparedPhotoCacheRef.current?.file === selectedPhotoFile
-          ? preparedPhotoCacheRef.current.photoData
-          : undefined;
 
       await submitComplaintWithOptionalPhoto({
         complaint: {
@@ -257,23 +222,13 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
           hostelName: studentBlock,
           block: studentBlock,
         },
-        selectedPhotoFile,
-        preparedPhoto: cachedUploadUrl,
-        onPhotoPrepared: (photoData) => {
-          if (selectedPhotoFile) {
-            preparedPhotoCacheRef.current = {
-              complaintId,
-              file: selectedPhotoFile,
-              photoData,
-            };
-          }
-        },
+        selectedPhotoFile: photo?.status === 'ready' ? photo.file : null,
+        preparedPhoto: photo?.status === 'ready' ? photo.data : undefined,
         onStatusChange: setStatusNotice,
         onSubmit,
       });
 
       pendingComplaintIdRef.current = null;
-      preparedPhotoCacheRef.current = null;
       setSubmittedId(complaintId);
 
       if (!isStudent) {
@@ -537,18 +492,34 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
 
           {/* Photo Upload Attachment via private Firestore documents */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              Attach Photo Proof (Cloud Storage)
-            </label>
-            {photoPreviewUrl ? (
-              <div className="relative neu-inset p-3 rounded-2xl flex items-center justify-center">
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              Attach a photo (optional)
+            </p>
+            {photo?.status === 'compressing' ? (
+              <div role="status" className="flex items-center justify-center gap-2 neu-inset rounded-2xl p-6 text-xs">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Compressing photo to 100 KB or less…
+              </div>
+            ) : photo?.status === 'failed' ? (
+              <div role="alert" className="neu-inset rounded-2xl p-4 text-xs text-rose-600 dark:text-rose-400">
+                <p>{photo.message}</p>
+                <button type="button" onClick={removePhoto} className="mt-2 font-semibold underline">
+                  Remove photo to try again or submit without it
+                </button>
+              </div>
+            ) : photo?.status === 'ready' ? (
+              <div className="relative neu-inset p-3 rounded-2xl flex flex-col items-center gap-2">
                 <img
-                  src={photoPreviewUrl}
-                  alt="Uploaded evidence preview"
+                  src={photo.data}
+                  alt="Compressed complaint photo preview"
                   className="max-h-56 w-auto rounded-xl object-contain"
                 />
+                <p role="status" className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Ready to submit · {Math.ceil(jpegByteSize(photo.data) / 1000)} KB of 100 KB
+                </p>
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={removePhoto}
                   aria-label="Remove attached photo"
                   title="Remove attached photo"
@@ -563,16 +534,20 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
                   <Upload className="w-5 h-5" />
                 </div>
                 <span className="text-xs text-slate-800 dark:text-slate-200 font-bold">
-                  Upload file or drag photo here
+                  Choose a photo
                 </span>
-                <span className="text-[11px] text-slate-400 mt-0.5">
-                  JPEG, JPG, PNG, or WebP · Maximum photo size is 20 MB.
+                <span className="text-xs text-center text-slate-600 dark:text-slate-300 mt-1">
+                  Automatically compressed to 100 KB or less before upload.
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  JPG, PNG or WebP · Original up to 20 MB
                 </span>
                 <input
                   type="file"
+                  disabled={isSubmitting}
                   accept={ALLOWED_COMPLAINT_PHOTO_ACCEPT}
                   onChange={handlePhotoUpload}
-                  className="hidden"
+                  className="sr-only"
                 />
               </label>
             )}
@@ -581,7 +556,7 @@ export const SubmitComplaintView: React.FC<SubmitComplaintViewProps> = ({
           <div className="pt-2">
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || photoBlocked}
               className="w-full py-3.5 px-4 neu-btn-primary rounded-xl text-xs font-bold tracking-wider flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
             >
               {isSubmitting ? (

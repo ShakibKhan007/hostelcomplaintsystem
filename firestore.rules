@@ -1,4 +1,7 @@
 rules_version = '2';
+// complaint_photos/{complaintId} is immutable. Its id, studentId and blockId
+// match the new complaint. dataUrl holds a JPEG, contentType is image/jpeg,
+// and createdAt is the server timestamp. All six fields are required.
 service cloud.firestore {
   match /databases/{database}/documents {
     function isSignedIn() {
@@ -391,6 +394,16 @@ service cloud.firestore {
         !existsAfter(/databases/$(database)/documents/complaint_photos/$(complaintId));
     }
 
+    function validComplaintJpeg(dataUrl) {
+      // 23 prefix characters + 33,334 Base64 quartets. The last quartet
+      // must end in == at the maximum length (100,000 vs 100,001–100,002 bytes).
+      return dataUrl is string &&
+        dataUrl.size() <= 133359 &&
+        (dataUrl.size() - 23) % 4 == 0 &&
+        dataUrl.matches('^data:image/jpeg;base64,/9j/[A-Za-z0-9+/]+={0,2}$') &&
+        (dataUrl.size() < 133359 || dataUrl.matches('.*==$'));
+    }
+
     // Compressed private photo attachments:
     // - Students read only their own; wardens read only their own blockId.
     // - Create requires signed-in approved student matching own uid & blockId, immutable after write.
@@ -417,10 +430,7 @@ service cloud.firestore {
         getAfter(/databases/$(database)/documents/complaints/$(complaintId)).data.studentId == request.auth.uid &&
         getAfter(/databases/$(database)/documents/complaints/$(complaintId)).data.blockId == request.resource.data.blockId &&
         request.resource.data.contentType == 'image/jpeg' &&
-        request.resource.data.dataUrl is string &&
-        request.resource.data.dataUrl.size() > 0 &&
-        request.resource.data.dataUrl.size() <= 650000 &&
-        request.resource.data.dataUrl.matches('^data:image/jpeg;base64,/9j/[A-Za-z0-9+/]+={0,2}$') &&
+        validComplaintJpeg(request.resource.data.dataUrl) &&
         request.resource.data.createdAt == request.time &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'student' &&
@@ -730,6 +740,13 @@ service cloud.firestore {
       allow delete: if isValidId(hostelCode) &&
         'blockId' in resource.data &&
         isChiefOf(resource.data.blockId);
+    }
+
+    // Trusted monitoring process writes only aggregate byte counts and a sample time.
+    // Wardens can watch this one document. No listing or client writes.
+    match /warden_metrics/storage {
+      allow get: if isChief() || isActiveStaff();
+      allow list, write: if false;
     }
 
     // System configurations: denied to all clients
