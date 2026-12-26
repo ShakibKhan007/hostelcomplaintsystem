@@ -31,6 +31,8 @@ import { StudentPendingApprovalView } from './components/StudentPendingApprovalV
 import { CheckCircle2, Maximize2, Smartphone, Tablet, Monitor } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { auth, db } from './firebase';
+import { useBlockProfile } from './hooks/useBlockProfile';
+import { renameBlock } from './services/blockNames';
 import { signOut, onAuthStateChanged } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import {
@@ -97,7 +99,8 @@ export default function App() {
   const [isAuthLoading, setIsAuthLoading] = useState(true);
 
   // Current authenticated user (authoritatively resolved from Firebase Auth + /email_roles)
-  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [account, setCurrentUser] = useState<AuthUser | null>(null);
+  const currentUser = useBlockProfile(account);
   const [pendingWardenSetup, setPendingWardenSetup] = useState<PendingWardenSetup | null>(null);
   const [pendingWardenVerification, setPendingWardenVerification] =
     useState<PendingWardenVerification | null>(null);
@@ -315,27 +318,27 @@ export default function App() {
       setPendingJoinRequestsCount(0);
       setBlockedMembersCount(0);
     }
-  }, [currentUser, isAuthLoading]);
+  }, [currentUser?.role, currentUser?.blockId, isAuthLoading]);
 
   // Real-time synchronization with Firebase Firestore (Runs only when session is verified)
   useEffect(() => {
     setSyncedBlock(null);
     if (isAuthLoading) return;
-    if (!currentUser) {
+    if (!account) {
       setComplaints([]);
       return;
     }
 
     const unsubscribe = subscribeComplaints(
-      currentUser,
+      account,
       (firestoreComplaints) => {
         if (Array.isArray(firestoreComplaints)) {
           // Double safeguard: students only ever hold their own tickets in state
-          if (currentUser.role === 'student') {
-            setComplaints(firestoreComplaints.filter((c) => c.studentId === currentUser.id));
+          if (account.role === 'student') {
+            setComplaints(firestoreComplaints.filter((c) => c.studentId === account.id));
           } else {
             setComplaints(firestoreComplaints);
-            setSyncedBlock(currentUser.blockId ?? null);
+            setSyncedBlock(account.blockId ?? null);
           }
         }
       },
@@ -348,7 +351,7 @@ export default function App() {
     );
 
     return () => unsubscribe();
-  }, [currentUser, isAuthLoading]);
+  }, [account, isAuthLoading]);
 
   // Auth Handlers
   const handleLoginSuccess = (user: AuthUser, redirectNotice?: string) => {
@@ -565,6 +568,12 @@ export default function App() {
 
   const isWarden = currentUser.role === 'warden';
   const isChief = isWarden && (currentUser as WardenUser).level === 'chief';
+  const handleRenameBlock = currentUser.role === 'warden' && currentUser.level === 'chief'
+    ? async (name: string) => {
+        await renameBlock(db, currentUser, name);
+        if (auth.currentUser?.uid === currentUser.id) showToast('Block name updated.');
+      }
+    : undefined;
 
   const getPageTitle = () => {
     switch (currentPage) {
@@ -764,6 +773,7 @@ export default function App() {
                       isWarden={isWarden}
                       isChief={isChief}
                       currentUser={currentUser}
+                      onRenameBlock={handleRenameBlock}
                       onOpenRotateCodeModal={isChief ? () => setIsRotateCodeModalOpen(true) : undefined}
                       onGoToJoinRequests={isChief ? () => setCurrentPage('joinRequests') : undefined}
                       onGoToStudentsRoster={() => setCurrentPage('studentsRoster')}
@@ -872,6 +882,8 @@ export default function App() {
                   {currentPage === 'profileSetup' && (
                     <ProfileSetupView
                       currentUser={currentUser}
+                      onRenameBlock={handleRenameBlock}
+                      onOpenRotateCodeModal={isChief ? () => setIsRotateCodeModalOpen(true) : undefined}
                       onProfileComplete={(updatedUser) => {
                         try {
                           sessionStorage.removeItem('pending_join_code');

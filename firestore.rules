@@ -1,4 +1,7 @@
 rules_version = '2';
+// block_names/{blockId} contains only name (required, single line, 1–128 characters).
+// blocks/{blockId} keeps the name plus immutable blockId, createdByUid,
+// createdByEmail and createdAt. Only wardens can read that private record.
 // complaint_photos/{complaintId} is immutable. Its id, studentId and blockId
 // match the new complaint. dataUrl holds a JPEG, contentType is image/jpeg,
 // and createdAt is the server timestamp. All six fields are required.
@@ -257,27 +260,56 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Immutable registry of hostel blocks to prevent cross-block hijacking during Chief onboarding.
+    function validBlockName(name) {
+      return shortText(name, 128) && name == name.trim() &&
+        name.matches('[^\\x00-\\x1f\\x7f\\x{2028}\\x{2029}]+');
+    }
+
+    function validBlock(data, id) {
+      return data.keys().hasOnly(['blockId', 'name', 'createdByUid', 'createdByEmail', 'createdAt']) &&
+        data.blockId == id && validBlockName(data.name) &&
+        shortText(data.createdByUid, 128) && shortText(data.createdByEmail, 254) &&
+        shortText(data.createdAt, 64);
+    }
+
+    function studentInBlock(id) {
+      let profile = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return profile.role == 'student' && profile.approvalStatus in ['approved', 'pending'] &&
+        studentMatchesBlock(profile, id);
+    }
+
+    function validBlockLabel(data, id) {
+      let registry = /databases/$(database)/documents/blocks/$(id);
+      return data.keys().hasOnly(['name']) && validBlockName(data.name) &&
+        (!exists(registry) || getAfter(registry).data.name == data.name);
+    }
+
+    // Members can follow a rename without access to the creator's contact details.
+    match /block_names/{blockId} {
+      allow get: if isWardenOf(blockId) || (hasVerifiedEmail() && studentInBlock(blockId));
+      allow create, update: if isValidId(blockId) && isChiefOf(blockId) &&
+        validBlockLabel(request.resource.data, blockId);
+      allow list, delete: if false;
+    }
+
+    // Registry ownership is permanent. Only the name may change with the shared label.
     match /blocks/{blockId} {
       allow read: if isWardenOf(blockId);
 
       allow create: if isValidId(blockId) &&
         hasVerifiedEmail() &&
         !exists(/databases/$(database)/documents/blocks/$(blockId)) &&
-        request.resource.data.keys().hasAll(['blockId', 'name', 'createdByUid', 'createdByEmail', 'createdAt']) &&
-        request.resource.data.keys().hasOnly(['blockId', 'name', 'createdByUid', 'createdByEmail', 'createdAt']) &&
-        request.resource.data.blockId == blockId &&
-        request.resource.data.name is string &&
-        request.resource.data.name.size() > 0 &&
-        request.resource.data.name.size() <= 128 &&
+        validBlock(request.resource.data, blockId) &&
         request.resource.data.createdByUid == request.auth.uid &&
         request.resource.data.createdByEmail == authEmailLower() &&
-        request.resource.data.createdAt is string &&
-        request.resource.data.createdAt.size() <= 64 &&
         !exists(emailRolePath()) &&
         isAfterChiefData(getAfter(emailRolePath()).data, blockId);
 
-      allow update, delete: if false;
+      allow update: if isValidId(blockId) && isChiefOf(blockId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']) &&
+        validBlock(request.resource.data, blockId) &&
+        getAfter(/databases/$(database)/documents/block_names/$(blockId)).data.name == request.resource.data.name;
+      allow delete: if false;
     }
 
     match /block_setup_codes/{codeId} {
@@ -719,7 +751,7 @@ service cloud.firestore {
 
       allow create: if isValidId(hostelCode) &&
         request.resource.data.code == hostelCode &&
-        shortText(request.resource.data.name, 128) && request.resource.data.active is bool &&
+        validBlockName(request.resource.data.name) && request.resource.data.active is bool &&
         isValidId(request.resource.data.blockId) &&
         (
           isChiefOf(request.resource.data.blockId) ||
@@ -733,6 +765,7 @@ service cloud.firestore {
       allow update: if isValidId(hostelCode) &&
         'blockId' in resource.data &&
         isChiefOf(resource.data.blockId) &&
+        validBlockName(request.resource.data.name) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           'code', 'blockId', 'role', 'level', 'uid'
         ]);

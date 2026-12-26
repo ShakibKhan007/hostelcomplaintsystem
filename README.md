@@ -27,6 +27,12 @@ HostelCare gives residents a way to report a problem and follow the repair. Each
 
 The three priorities are **High**, **Medium** and **Low**. Categories include plumbing, electrical, cleaning, food, furniture, maintenance, water supply, Wi-Fi and other issues.
 
+### Rename a block
+
+As Chief Warden, go to **Dashboard → Assigned Block → Rename** or **Settings → Hostel Block → Rename**. Enter a name of up to 128 characters on one line and select **Save name**. Use **Cancel** or Escape to discard the edit. The block name saves separately from the rest of the profile.
+
+Students and staff see the new name without rejoining. The join code, membership, permissions and complaint history stay the same. **Rotate** changes the join code separately.
+
 ### Photos and exports
 
 Students can attach a JPG, PNG or WebP image up to 20 MB. The browser converts it to a JPEG of at most **100,000 bytes (100 KB)** before submission. If compression cannot meet the limit, choose a smaller image. The encoded image takes more space in Firestore than the JPEG file itself.
@@ -57,6 +63,7 @@ GitHub Pages  →  Browser  →  Firebase Authentication
 | --- | --- |
 | `users/{uid}` | Resident or warden profile, block membership and approval information. |
 | `blocks/{blockId}` and `hostels/{hostelCode}` | Block records and the join codes used to locate them. |
+| `block_names/{blockId}` | Current display name after a rename. Members can read this name without reading the private registration. |
 | `join_requests/{requestId}` | Student requests awaiting review and their outcomes. |
 | `staff/{staffId}` and `email_roles/{emailId}` | Staff membership and account role records. |
 | `complaints/{complaintId}` | Ticket details, room, student reference, block, status, assignment and notes. |
@@ -142,6 +149,8 @@ npm run storage:preview
 See the [reporter guide](https://github.com/ShakibKhan007/hostelcomplaintsystem/blob/main/scripts/storage/README.md) for permissions and scheduling. Run only one publisher per installation.
 
 ## Deployment
+
+Deploy the reviewed Firestore rules before releasing the rename controls. The first rename creates the shared name and updates the chief's profile, the active invite and the registration when present in a single transaction. Existing blocks use their saved profile names until the first rename. No student or complaint migration is required.
 
 Run `npm run build:pages` with the intended release configuration to generate `docs/`. Check that the build points to the correct Firebase project before publishing.
 

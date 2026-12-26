@@ -155,14 +155,14 @@ export const StaffAdminView: React.FC<StaffAdminViewProps> = ({ warden }) => {
 ------------------------------------------------
 Member: ${staff.name}
 Role: ${staff.designation}
-Assigned Hostel: ${staff.block || blockName} (${staff.hostelCode || hostelCode})
+Assigned Hostel: ${blockName} (${staff.hostelCode || hostelCode})
 
 HOW TO ACCESS THE WARDEN PORTAL:
 1. Open Portal: ${portalUrl}
 2. Select Portal: "Warden & Sub-Staff"
 3. Click "Continue with Google" using your registered Google email: ${staff.email}
 
-Authority Granted: View complaints & join requests for ${staff.block || blockName}, and update complaint status, priority, technician assignment, and notes.
+Authority Granted: View complaints & join requests for ${blockName}, and update complaint status, priority, technician assignment, and notes.
 ------------------------------------------------`;
   };
 
@@ -720,7 +720,7 @@ Authority Granted: View complaints & join requests for ${staff.block || blockNam
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-slate-500">Assigned Hostel:</span>
-                <span className="font-semibold text-slate-800 dark:text-white">{sharingStaff.block || blockName}</span>
+                <span className="font-semibold text-slate-800 dark:text-white [overflow-wrap:anywhere]">{blockName}</span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-slate-500">Login Portal:</span>

@@ -129,7 +129,7 @@ export async function submitStudentJoinRequest(
 
     const requestId = `${student.id}_${cleanCode}`;
     const requestRef = doc(db, 'join_requests', requestId);
-    const resolvedHostelName = hostelName || hostel.name || student.hostelName || `Hostel ${cleanCode}`;
+    const resolvedHostelName = hostel.name || hostelName || student.hostelName || `Hostel ${cleanCode}`;
 
     const requestData: JoinRequest = {
       id: requestId,
@@ -143,7 +143,7 @@ export async function submitStudentJoinRequest(
       blockId: hostel.blockId,
       hostelCode: cleanCode,
       hostelName: resolvedHostelName,
-      block: student.block || resolvedHostelName,
+      block: resolvedHostelName,
       status: 'pending',
       createdAt: new Date().toISOString(),
     };
@@ -250,7 +250,7 @@ export async function acceptStudentJoinRequest(
       approvalStatus: 'approved',
       blockId: request.blockId,
       hostelCode: request.hostelCode,
-      hostelName: request.hostelName || warden.hostelName || warden.block || request.blockId,
+      hostelName: warden.hostelName || warden.block || request.hostelName || request.blockId,
       room: request.room,
       block: warden.block || request.block || request.hostelName || request.blockId,
       profileCompleted: true,

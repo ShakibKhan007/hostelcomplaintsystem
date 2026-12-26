@@ -92,7 +92,7 @@ export const StudentPortalView: React.FC<StudentPortalViewProps> = ({
                 Room: <strong className="text-[#2B1D14] dark:text-[#F5EFE6]">{currentUser.room}</strong>
               </span>
             </span>
-            <span className="neu-inset-sm px-2.5 py-0.5 rounded-lg font-mono text-[11px] font-bold text-[#A67C52] dark:text-[#D9B382]">
+            <span className="neu-inset-sm max-w-full [overflow-wrap:anywhere] px-2.5 py-0.5 rounded-lg font-mono text-[11px] font-bold text-[#A67C52] dark:text-[#D9B382]">
               {blockWithCode}
             </span>
             {currentUser.rollNo && (

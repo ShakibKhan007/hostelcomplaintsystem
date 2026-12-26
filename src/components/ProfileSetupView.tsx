@@ -14,23 +14,15 @@ import {
   HostelBlock,
 } from '../services/hostelService';
 import { submitStudentJoinRequest } from '../services/wardenManagementService';
-import { RotateCodeModal } from './RotateCodeModal';
+import { BlockNameEditor } from './BlockNameEditor';
 
 interface ProfileSetupViewProps {
   currentUser: AuthUser;
   onProfileComplete: (updatedUser: AuthUser) => void;
+  onRenameBlock?: (name: string) => Promise<void>;
+  onOpenRotateCodeModal?: () => void;
   isEditingExisting?: boolean;
 }
-
-const HOSTEL_BLOCKS = [
-  'Block A (Boys Hostel)',
-  'Block B (Boys Hostel)',
-  'Block C (Girls Hostel)',
-  'Block D (Girls Hostel)',
-  'PG & Research Scholars Wing',
-  'International Students Hostel',
-  'General Hostel Wing'
-];
 
 const COMMON_COURSES = [
   'Diploma in Mechatronics',
@@ -50,6 +42,8 @@ const WARDEN_DESIGNATIONS = [
 export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
   currentUser,
   onProfileComplete,
+  onRenameBlock,
+  onOpenRotateCodeModal,
   isEditingExisting = false,
 }) => {
   const activeRole: 'student' | 'warden' = currentUser.role;
@@ -57,7 +51,7 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
   const [name, setName] = useState(currentUser.name || '');
   const [email] = useState(currentUser.email || auth.currentUser?.email || '');
   const [phone, setPhone] = useState(currentUser.phone || '');
-  const [block, setBlock] = useState(currentUser.block || HOSTEL_BLOCKS[0]);
+  const block = currentUser.hostelName || currentUser.block || '';
   const [hostelCode, setHostelCode] = useState(currentUser.hostelCode || '');
   const [verifiedHostel, setVerifiedHostel] = useState<HostelBlock | null>(null);
   const [isVerifyingCode, setIsVerifyingCode] = useState(false);
@@ -80,16 +74,12 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
   const wardenUser = currentUser as WardenUser;
   const isChiefWarden = activeRole === 'warden' && wardenUser.level === 'chief';
   const [designation, setDesignation] = useState(wardenUser.designation || WARDEN_DESIGNATIONS[0]);
-  const [wardenHostelCode, setWardenHostelCode] = useState(
-    currentUser.role === 'warden' ? currentUser.hostelCode || 'BLOCK-A' : ''
-  );
-  const [isRotateModalOpen, setIsRotateModalOpen] = useState(false);
 
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (activeRole === 'student' && hostelCode.trim()) {
+    if (activeRole === 'student' && !isJoinCodeLocked && hostelCode.trim()) {
       let isCurrent = true;
       setIsVerifyingCode(true);
       setCodeError(null);
@@ -101,7 +91,6 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
 
         if (found) {
           setVerifiedHostel(found);
-          setBlock(found.name);
           setCodeError(null);
         } else {
           setVerifiedHostel(null);
@@ -114,7 +103,7 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
         clearTimeout(timeout);
       };
     }
-  }, [hostelCode, activeRole]);
+  }, [hostelCode, activeRole, isJoinCodeLocked]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -154,10 +143,7 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
           : hostelCode.trim().toUpperCase();
 
         const targetApprovalStatus = canSubmitJoinRequest ? 'pending' : currentApprovalStatus;
-        const resolvedHostelName =
-          (!isJoinCodeLocked && verifiedHostel?.name) ||
-          studentUser.hostelName ||
-          block;
+        const resolvedHostelName = (!isJoinCodeLocked && verifiedHostel?.name) || block;
 
         let resolvedBlockId =
           (!isJoinCodeLocked && verifiedHostel?.blockId) ||
@@ -206,11 +192,6 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
           ...wardenUser,
           role: 'warden',
           name: name.trim(),
-          block: isChiefWarden ? block : wardenUser.block || block,
-          blockId: wardenUser.blockId,
-          level: wardenUser.level,
-          hostelCode: wardenUser.hostelCode || wardenHostelCode,
-          hostelName: wardenUser.hostelName || (isChiefWarden ? block : wardenUser.block || block),
           designation: designation,
           phone: phone.trim() || undefined,
           email: email || undefined,
@@ -260,6 +241,13 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
           <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 text-xs flex items-start gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>{error}</span>
+          </div>
+        )}
+
+        {activeRole === 'warden' && (
+          <div className="pb-4 border-b border-slate-200 dark:border-slate-800">
+            <p className="mb-1 text-xs font-medium text-slate-600 dark:text-slate-300">Hostel Block</p>
+            <BlockNameEditor name={block || wardenUser.blockId} onRename={isChiefWarden ? onRenameBlock : undefined} />
           </div>
         )}
 
@@ -396,62 +384,35 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
             </>
           ) : (
             <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Hostel Block
-                  </label>
-                  {isChiefWarden ? (
-                    <select
-                      value={block}
-                      onChange={(e) => setBlock(e.target.value)}
-                      className="w-full px-3 py-2 text-xs neu-btn text-slate-900 dark:text-white focus:outline-none cursor-pointer"
-                    >
-                      {HOSTEL_BLOCKS.map((b) => (
-                        <option key={b} value={b}>
-                          {b}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      disabled
-                      value={block}
-                      className="w-full px-3 py-2 text-xs neu-inset text-slate-500 cursor-not-allowed"
-                    />
-                  )}
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Designation
-                  </label>
-                  <select
-                    value={designation}
-                    onChange={(e) => setDesignation(e.target.value)}
-                    className="w-full px-3 py-2 text-xs neu-btn text-slate-900 dark:text-white focus:outline-none cursor-pointer"
-                  >
-                    {WARDEN_DESIGNATIONS.map((desig) => (
-                      <option key={desig} value={desig}>
-                        {desig}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div>
+                <label htmlFor="warden-designation" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Designation
+                </label>
+                <select
+                  id="warden-designation"
+                  value={designation}
+                  onChange={(e) => setDesignation(e.target.value)}
+                  className="w-full px-3 py-2 text-xs neu-btn text-slate-900 dark:text-white focus:outline-none cursor-pointer"
+                >
+                  {WARDEN_DESIGNATIONS.map((desig) => (
+                    <option key={desig} value={desig}>
+                      {desig}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="p-4 neu-inset flex items-center justify-between">
                 <div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">Active Block Join Code</div>
                   <div className="font-mono text-base font-bold text-slate-900 dark:text-white mt-0.5">
-                    {wardenHostelCode}
+                    {wardenUser.hostelCode}
                   </div>
                 </div>
-                {isChiefWarden && (
+                {isChiefWarden && onOpenRotateCodeModal && (
                   <button
                     type="button"
-                    onClick={() => setIsRotateModalOpen(true)}
+                    onClick={onOpenRotateCodeModal}
                     className="px-3 py-1.5 neu-btn text-xs font-medium flex items-center gap-1.5 cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
@@ -474,17 +435,6 @@ export const ProfileSetupView: React.FC<ProfileSetupViewProps> = ({
           </div>
         </form>
       </div>
-
-      {isChiefWarden && (
-        <RotateCodeModal
-          isOpen={isRotateModalOpen}
-          onClose={() => setIsRotateModalOpen(false)}
-          warden={wardenUser}
-          onCodeUpdated={(newCode) => {
-            setWardenHostelCode(newCode);
-          }}
-        />
-      )}
     </div>
   );
 };

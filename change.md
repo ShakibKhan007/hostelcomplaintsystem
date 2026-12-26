@@ -2,6 +2,15 @@
 
 Each entry links to its Git diff. For future code changes, add the date, affected files, reason for the change and verification steps at the top of this file.
 
+## 24 December 2026
+
+### Rename a block from the dashboard or Settings
+
+- [BlockNameEditor](src/components/BlockNameEditor.tsx) lets the Chief Warden rename their block in [DashboardView](src/components/DashboardView.tsx) and [ProfileSetupView](src/components/ProfileSetupView.tsx). [App](src/App.tsx) also shares the join code rotation dialog between these screens.
+- [blockNames](src/services/blockNames.ts) saves the name in one transaction. [Firestore rules](firestore.rules) restrict edits to that block's chief, preserve the registration fields and keep the creator's details private.
+- [useBlockProfile](src/hooks/useBlockProfile.ts) follows the current name by block ID. [StudentPortalView](src/components/StudentPortalView.tsx), [StaffAdminView](src/components/StaffAdminView.tsx) and [wardenManagementService](src/services/wardenManagementService.ts) display or share it while preserving prior complaints.
+- Run `npm test` for [interface and validation checks](tests/blockNames.test.ts), then the [local emulator tests](tests/firestore.rules.test.ts) described in the README for access, live updates, legacy blocks and complaint handling. Run `npm run lint` and `npm run build` before release.
+
 ## 22 December 2026
 
 ### Show open complaints on the hostel TV · [0b14b2b](https://github.com/ShakibKhan007/hostelcomplaintsystem/commit/0b14b2ba47e7b301267d0b0920aa059f26e1c234)

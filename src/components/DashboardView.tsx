@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { EmptyRegisterModal } from './EmptyRegisterModal';
+import { BlockNameEditor } from './BlockNameEditor';
 import { useResolvedPhotoUrl } from '../hooks/useResolvedPhotoUrl';
 
 interface DashboardViewProps {
@@ -43,6 +44,7 @@ interface DashboardViewProps {
   isWarden: boolean;
   isChief?: boolean;
   currentUser?: AuthUser | null;
+  onRenameBlock?: (name: string) => Promise<void>;
   onOpenRotateCodeModal?: () => void;
   onGoToJoinRequests?: () => void;
   onGoToStudentsRoster?: () => void;
@@ -140,6 +142,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   isWarden,
   isChief = false,
   currentUser,
+  onRenameBlock,
   onOpenRotateCodeModal,
   onGoToJoinRequests,
   onGoToStudentsRoster,
@@ -461,7 +464,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         {/* Assigned Block Card (1 col) */}
-        <div className="neu-card p-6 flex flex-col justify-between">
+        <div className="neu-card p-6 flex flex-col justify-between min-w-0">
           <div>
             <div className="flex items-center justify-between mb-2">
               <span className="neu-inset-sm px-2.5 py-1 rounded-full text-[10px] font-mono font-bold text-blue-600 dark:text-blue-400 uppercase tracking-wider">
@@ -469,12 +472,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </span>
               <Building2 className="w-5 h-5 text-blue-600 dark:text-blue-400" />
             </div>
-            <h3 className="font-syne text-lg font-bold text-slate-800 dark:text-white mt-2">
-              {hostelName}
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Complaints logged with this code appear directly in this dispatch console.
-            </p>
+            <BlockNameEditor name={hostelName} onRename={isChief ? onRenameBlock : undefined} />
           </div>
 
           <div className="mt-4 pt-4 border-t border-slate-300/40 dark:border-white/10 space-y-3">

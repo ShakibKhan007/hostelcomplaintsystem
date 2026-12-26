@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { renameBlock } from '../src/services/blockNames';
+import type { WardenUser } from '../src/types';
 import { publishUsage } from '../scripts/storage/usage.mjs';
 import { expect } from 'vitest';
 import { describe, it, beforeAll, afterAll, beforeEach } from 'vitest';
@@ -16,6 +18,7 @@ import {
   getDocs,
   doc,
   getDoc,
+  onSnapshot,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -354,6 +357,139 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
   beforeEach(async () => {
     await testEnv.clearFirestore();
     await seedBaseData();
+  });
+
+  describe('Renaming a hostel block', () => {
+    const chief: WardenUser = {
+      id: CHIEF_A_UID, name: 'Chief A', role: 'warden', level: 'chief',
+      blockId: 'BLOCK-A', hostelCode: 'JOIN-A-101',
+    };
+    const original = 'Block A (Boys Hostel)';
+
+    beforeEach(async () => {
+      await testEnv.withSecurityRulesDisabled(async ctx => {
+        const db = ctx.firestore();
+        await setDoc(doc(db, 'users', chief.id), {
+          uid: chief.id, name: chief.name, role: chief.role, blockId: chief.blockId,
+          hostelCode: chief.hostelCode, hostelName: original, block: original,
+        });
+        await updateDoc(doc(db, 'users', STUDENT_A_APPROVED_UID), { hostelCode: 'OLD-CODE', block: original });
+        await setDoc(doc(db, 'complaint_photos', 'CMP-A1'), {
+          id: 'CMP-A1', blockId: chief.blockId, studentId: STUDENT_A_APPROVED_UID,
+          dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+        });
+      });
+    });
+
+    it('updates open sessions and invites while preserving old memberships, complaints and photos', async () => {
+      const db = chiefACtx().firestore();
+      const student = studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL).firestore();
+      const label = doc(student, 'block_names', chief.blockId);
+      const resident = doc(student, 'users', STUDENT_A_APPROVED_UID);
+      const ticket = doc(student, 'complaints', 'CMP-A1');
+      const photo = doc(student, 'complaint_photos', 'CMP-A1');
+      const readHistory = async () => Promise.all([resident, ticket, photo].map(async ref => (await getDoc(ref)).data()));
+      const before = await readHistory();
+      const name = 'East Wing & Annex';
+      let stop = () => {};
+      const changed = new Promise<string>((resolve, reject) => {
+        stop = onSnapshot(label, snap => {
+          if (snap.exists()) resolve(snap.data().name);
+        }, reject);
+      });
+      try {
+        await renameBlock(db, { ...chief, hostelCode: 'STALE-TAB' }, '  ' + name + '  ');
+        expect(await changed).toBe(name);
+      } finally {
+        stop();
+      }
+      expect((await getDoc(doc(db, 'blocks', chief.blockId))).data()).toMatchObject({
+        name, blockId: chief.blockId, createdByUid: chief.id,
+      });
+      expect((await getDoc(doc(student, 'hostels', chief.hostelCode!))).data()).toEqual({
+        name, active: true, code: chief.hostelCode, blockId: chief.blockId,
+      });
+      expect((await getDoc(doc(db, 'users', chief.id))).data()).toMatchObject({
+        block: name, hostelName: name, blockId: chief.blockId, hostelCode: chief.hostelCode,
+      });
+      await renameBlock(db, chief, 'South Hall');
+      expect((await getDoc(label)).data()).toEqual({ name: 'South Hall' });
+      expect(await readHistory()).toEqual(before);
+      await assertSucceeds(submitTicket(student, STUDENT_A_APPROVED_UID, 'CMP-A2', {
+        ...before[1], id: 'CMP-A2', createdAt: serverTimestamp(), hostelName: 'South Hall',
+      }));
+      expect((await getDoc(doc(db, 'complaints', 'CMP-A2'))).data()?.blockId).toBe(chief.blockId);
+    });
+
+    it('restricts reading to members and renaming to the chief of that block', async () => {
+      const db = chiefACtx().firestore();
+      const resident = studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL);
+      const pending = studentCtx(STUDENT_A_PENDING_UID, STUDENT_A_PENDING_EMAIL);
+      const members = [resident, pending, staffACtx()];
+      const others = [testEnv.unauthenticatedContext(), inactiveStaffCtx(), chiefBCtx(),
+        studentCtx(STUDENT_B_PENDING_UID, STUDENT_B_PENDING_EMAIL),
+        studentCtx(STUDENT_A_BLOCKED_UID, STUDENT_A_BLOCKED_EMAIL)];
+      for (const caller of [...members, ...others]) {
+        await assertFails(setDoc(doc(caller.firestore(), 'block_names', chief.blockId), { name: original }));
+      }
+      await renameBlock(db, chief, 'East');
+      for (const caller of members) {
+        expect((await getDoc(doc(caller.firestore(), 'block_names', chief.blockId))).data()).toEqual({ name: 'East' });
+      }
+      for (const caller of others) {
+        await assertFails(getDoc(doc(caller.firestore(), 'block_names', chief.blockId)));
+      }
+      for (const caller of [...members, ...others]) {
+        const other = caller.firestore();
+        await assertFails(getDocs(collection(other, 'block_names')));
+        await assertFails(updateDoc(doc(other, 'block_names', chief.blockId), { name: 'East' }));
+        await assertFails(updateDoc(doc(other, 'blocks', chief.blockId), { name: 'East' }));
+      }
+      await assertFails(getDoc(doc(resident.firestore(), 'blocks', chief.blockId)));
+      await assertFails(deleteDoc(doc(db, 'block_names', chief.blockId)));
+    });
+
+    it('rejects invalid names, partial changes and changes to block identity or registration', async () => {
+      const db = chiefACtx().firestore();
+      const label = doc(db, 'block_names', chief.blockId);
+      const registry = doc(db, 'blocks', chief.blockId);
+      const rename = (name: unknown, extra = {}) => writeBatch(db)
+        .set(label, { name }).update(registry, { name, ...extra }).commit();
+      for (const invalid of ['', '  ', ' untrimmed', 'a\nb', 'x'.repeat(129), 12, null]) {
+        await assertFails(rename(invalid));
+      }
+      await assertFails(setDoc(label, {}));
+      await assertFails(setDoc(label, { name: original, extra: true }));
+      await assertFails(setDoc(label, { name: 'Partial' }));
+      await assertFails(updateDoc(registry, { name: 'Partial' }));
+      for (const key of ['createdAt', 'createdByUid', 'createdByEmail', 'blockId', 'other']) {
+        await assertFails(rename('Changed', { [key]: 'other' }));
+      }
+      await assertSucceeds(rename('A'.repeat(128)));
+      await assertFails(rename(' '));
+      await assertFails(updateDoc(label, { extra: true }));
+      await assertFails(deleteDoc(registry));
+    });
+
+    it('leaves all names intact on a mismatched join code and supports older blocks without a registry entry', async () => {
+      const db = chiefACtx().firestore();
+      const profile = doc(db, 'users', chief.id);
+      await testEnv.withSecurityRulesDisabled(async ctx => {
+        await updateDoc(doc(ctx.firestore(), 'users', chief.id), { hostelCode: 'JOIN-B-202' });
+      });
+      await expect(renameBlock(db, chief, 'Wrong')).rejects.toThrow(/join code/);
+      expect((await getDoc(profile)).data()?.hostelName).toBe(original);
+      expect((await getDoc(doc(db, 'blocks', chief.blockId))).data()?.name).toBe(original);
+      expect((await getDoc(doc(db, 'block_names', chief.blockId))).exists()).toBe(false);
+      await testEnv.withSecurityRulesDisabled(async ctx => {
+        const admin = ctx.firestore();
+        await updateDoc(doc(admin, 'users', chief.id), { hostelCode: chief.hostelCode });
+        await deleteDoc(doc(admin, 'blocks', chief.blockId));
+      });
+      await renameBlock(db, chief, 'Older Hall');
+      expect((await getDoc(doc(db, 'block_names', chief.blockId))).data()).toEqual({ name: 'Older Hall' });
+      expect((await getDoc(doc(db, 'blocks', chief.blockId))).exists()).toBe(false);
+    });
   });
 
   it('1. Chief of A can create and deactivate staff in A, but is denied in B', async () => {
