@@ -22,6 +22,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  deleteField,
   writeBatch,
   serverTimestamp,
   setLogLevel,
@@ -421,6 +422,30 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       expect((await getDoc(doc(db, 'complaints', 'CMP-A2'))).data()?.blockId).toBe(chief.blockId);
     });
 
+    it('renames a legacy registration without exposing, changing or deleting its setup code', async () => {
+      const db = chiefACtx().firestore();
+      const registry = doc(db, 'blocks', chief.blockId);
+      const label = doc(db, 'block_names', chief.blockId);
+      await testEnv.withSecurityRulesDisabled(async ctx => {
+        await updateDoc(doc(ctx.firestore(), 'blocks', chief.blockId), { setupCode: 'legacy-test-only' });
+      });
+      const before = (await getDoc(registry)).data();
+      const name = 'NEW HOSTEL';
+      await renameBlock(db, chief, name);
+      expect((await getDoc(registry)).data()).toEqual({ ...before, name });
+      expect((await getDoc(doc(db, 'hostels', chief.hostelCode!))).data()?.name).toBe(name);
+      expect((await getDoc(doc(db, 'users', chief.id))).data()).toMatchObject({ block: name, hostelName: name });
+      const student = studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL).firestore();
+      expect((await getDoc(doc(student, 'block_names', chief.blockId))).data()).toEqual({ name });
+      await assertFails(getDoc(doc(student, 'blocks', chief.blockId)));
+      for (const setupCode of ['changed', deleteField()]) {
+        await assertFails(writeBatch(db)
+          .update(registry, { name: 'Other', setupCode })
+          .set(label, { name: 'Other' }).commit());
+      }
+      expect((await getDoc(label)).data()).toEqual({ name });
+    });
+
     it('restricts reading to members and renaming to the chief of that block', async () => {
       const db = chiefACtx().firestore();
       const resident = studentCtx(STUDENT_A_APPROVED_UID, STUDENT_A_APPROVED_EMAIL);
@@ -462,7 +487,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
       await assertFails(setDoc(label, { name: original, extra: true }));
       await assertFails(setDoc(label, { name: 'Partial' }));
       await assertFails(updateDoc(registry, { name: 'Partial' }));
-      for (const key of ['createdAt', 'createdByUid', 'createdByEmail', 'blockId', 'other']) {
+      for (const key of ['createdAt', 'createdByUid', 'createdByEmail', 'blockId', 'setupCode', 'other']) {
         await assertFails(rename('Changed', { [key]: 'other' }));
       }
       await assertSucceeds(rename('A'.repeat(128)));
@@ -1096,7 +1121,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     // Cannot read setup code doc directly
     await assertFails(getDoc(doc(dbNew, 'block_setup_codes', 'private')));
 
-    const tryOnboardWithCode = async (setupCode: string | Bytes, blockId: string, joinCode: string) => {
+    const tryOnboardWithCode = async (setupCode: string | Bytes, blockId: string, joinCode: string, extra = {}) => {
       const batch = writeBatch(dbNew);
       batch.set(doc(dbNew, 'blocks', blockId), {
         blockId,
@@ -1104,6 +1129,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
         createdByUid: newUid,
         createdByEmail: newEmail,
         createdAt: '2026-02-01T00:00:00.000Z',
+        ...extra,
       });
       batch.set(doc(dbNew, 'email_roles', newEmail), {
         role: 'warden',
@@ -1136,6 +1162,7 @@ describe('Hostel Grievance Portal Firestore Security Rules (P1, P2, P3)', () => 
     await assertFails(tryOnboardWithCode(proofFor('another-user'), 'BLK-OTHER', 'OTHER'));
     await assertFails(tryOnboardWithCode('', 'BLK-EMPTY', 'EMPTY'));
     await assertFails(tryOnboardWithCode('0'.repeat(64), 'BLK-WRONG', 'WRONG'));
+    await assertFails(tryOnboardWithCode(proofFor(newUid), 'BLK-NEW', 'JOIN-NEW', { setupCode: 'legacy-test-only' }));
 
     // Cannot write email_roles directly without creating /blocks doc
     await assertFails(

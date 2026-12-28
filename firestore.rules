@@ -2,6 +2,7 @@ rules_version = '2';
 // block_names/{blockId} contains only name (required, single line, 1–128 characters).
 // blocks/{blockId} keeps the name plus immutable blockId, createdByUid,
 // createdByEmail and createdAt. Only wardens can read that private record.
+// Older registrations can retain an immutable setupCode string (up to 128 characters).
 // complaint_photos/{complaintId} is immutable. Its id, studentId and blockId
 // match the new complaint. dataUrl holds a JPEG, contentType is image/jpeg,
 // and createdAt is the server timestamp. All six fields are required.
@@ -266,7 +267,8 @@ service cloud.firestore {
     }
 
     function validBlock(data, id) {
-      return data.keys().hasOnly(['blockId', 'name', 'createdByUid', 'createdByEmail', 'createdAt']) &&
+      return data.keys().hasOnly(['blockId', 'name', 'createdByUid', 'createdByEmail', 'createdAt', 'setupCode']) &&
+        optionalText(data, 'setupCode', 128) &&
         data.blockId == id && validBlockName(data.name) &&
         shortText(data.createdByUid, 128) && shortText(data.createdByEmail, 254) &&
         shortText(data.createdAt, 64);
@@ -299,6 +301,7 @@ service cloud.firestore {
       allow create: if isValidId(blockId) &&
         hasVerifiedEmail() &&
         !exists(/databases/$(database)/documents/blocks/$(blockId)) &&
+        !('setupCode' in request.resource.data) &&
         validBlock(request.resource.data, blockId) &&
         request.resource.data.createdByUid == request.auth.uid &&
         request.resource.data.createdByEmail == authEmailLower() &&

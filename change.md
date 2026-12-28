@@ -2,6 +2,13 @@
 
 Each entry links to its Git diff. For future code changes, add the date, affected files, reason for the change and verification steps at the top of this file.
 
+## 28 December 2026
+
+### Allow Chief Wardens to rename older blocks
+
+- [Firestore rules](firestore.rules) now accept an existing `setupCode` on an older block registration. Only the name can change. New registrations still reject that field.
+- Run the [Firestore emulator tests](tests/firestore.rules.test.ts) to verify that a rename updates the shared name, invite and warden profile together. The tests also check that students cannot read the private registration and that clients cannot add, change or remove the legacy field.
+
 ## 24 December 2026
 
 ### Rename a block from the dashboard or Settings
